@@ -1411,6 +1411,10 @@ extension UsageStore {
             FleetClient.shared.refresh(force: force)
             return
         }
+        await self.refreshProviderTokenUsage(provider, force: force)
+    }
+
+    private func refreshProviderTokenUsage(_ provider: UsageProvider, force: Bool) async {
         guard ProviderDescriptorRegistry.descriptor(for: provider).tokenCost.supportsTokenCost else {
             self.resetTokenUsageState(for: provider)
             return
