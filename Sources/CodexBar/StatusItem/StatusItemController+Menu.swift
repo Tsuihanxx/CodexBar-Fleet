@@ -673,6 +673,9 @@ extension StatusItemController {
                 context: context.openAIContext,
                 addedOpenAIWebItems: addedOpenAIWebItems)
             self.addUsageHistoryClusterIfNeeded(to: menu, context: context)
+            if FleetClient.enabled, context.currentProvider == .codex {
+                self.addFleetDevices(to: menu)
+            }
             self.addUserPluginMenuCards(to: menu, width: context.menuWidth)
         }
     }

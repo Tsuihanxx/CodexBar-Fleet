@@ -55,6 +55,14 @@ enum CodexBarEntryPoint {
         guard CodexBarSingleInstance.shouldContinueLaunch(arguments: CommandLine.arguments) else {
             return
         }
+        if FleetClient.enabled {
+            do {
+                try FleetClient.prepare()
+            } catch {
+                NSAlert(error: error).runModal()
+                return
+            }
+        }
         TerminalLauncher().cleanUpAbandonedConfigs()
         KeychainACLInspectionSubprocess.enableForCurrentExecutable()
         CodexBarApp.main()
@@ -103,7 +111,7 @@ struct CodexBarApp: App {
         }
 
         let preferencesSelection = PreferencesSelection()
-        let settings = SettingsStore()
+        let settings = SettingsStore(performInitialProviderDetection: !FleetClient.enabled)
         ProviderNetworkProxy.configureApp(proxy: settings.networkProxy)
         Self.applyLanguagePreference(from: settings)
         configureUsageFormatterLocalizationProvider()
@@ -509,6 +517,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.installDebugMemoryPressureObserverIfNeeded()
         #endif
         self.ensureStatusController()
+        if FleetClient.enabled, let store = self.store {
+            FleetClient.shared.start(store: store)
+        }
         self.observeSettingsApplicationMenuLanguage()
         self.scheduleSettingsApplicationMenuValidation(
             missingItemRetriesRemaining: Self.settingsMenuReadinessRetryCount,
@@ -577,6 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if FleetClient.enabled { FleetClient.shared.stop() }
         self.cloudSyncCoordinator?.stop()
         self.memoryPressureMonitor.stop()
         #if DEBUG
@@ -789,6 +801,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.statusController = statusController
             if let concreteStatusController = statusController as? StatusItemController {
                 concreteStatusController.cloudSyncState = self.cloudSyncState
+                if FleetClient.enabled, CommandLine.arguments.contains("--verify-ui") {
+                    concreteStatusController.verifyFleetMenu()
+                }
                 MenuSwitchFlickerProbe.startIfRequested(controller: concreteStatusController)
             }
             return

@@ -1,6 +1,6 @@
-# CodexBar Fleet 0.1.0
+# CodexBar Fleet（macOS 0.2.0 / Windows 0.1.0）
 
-这是 CodexBar 的独立桌面客户端。只统计 ChatGPT 订阅在 Codex 中产生、且能从所选设备的日志辨认的请求。五小时和每周额度来自同一订阅的服务端，费用按 API 定价折算，不是信用卡账单。
+Mac 版直接使用原项目的 AppKit 菜单、SwiftUI 图表和设置窗口。Windows 版使用 Electron 托盘，两个客户端共用统计与同步逻辑。只统计 ChatGPT 订阅在 Codex 中产生、且能从所选设备的日志辨认的请求。五小时和每周额度来自同一订阅的服务端，费用按 API 定价折算，不是信用卡账单。
 
 ## 使用
 
@@ -17,7 +17,7 @@ Mac 请解压 Apple Silicon 版，放到「应用程序」后打开。Windows x6
 ## 两台 Mac 使用 iCloud Drive
 
 1. 两台电脑使用同一个 Apple 账户和同一个 Codex 订阅。先在第一台的 iCloud Drive 新建一个专用文件夹，等它出现在另一台电脑上。建议在 Finder 中为该文件夹选择「保留下载」。
-2. 在第一台的「设置」选择 iCloud Drive，填写设备名、选择该文件夹并保存。待第一批文件同步后，在第二台选择同一个文件夹，使用不同设备名。配对后设备名称保持固定。
+2. 在第一台的「全部设备 → 同步设置…」选择 iCloud Drive，点「保存」后选取该文件夹。Mac 首次启动会自动生成独立的设备名。待第一批文件同步后，在第二台选择同一个文件夹，使用不同设备名。配对后设备名称保持固定。
 3. 在「全部设备」查看两台的记录。每台独立写入自己的增量批次。不要手工编辑这些批次，也不要共享正在运行的 SQLite 数据库。文件由 iCloud Drive 负责传输，速度取决于系统同步状态。批次中有设备名、请求摘要、时间、模型和 Token 等统计字段，不含聊天原文和登录凭据。请选择私人目录。
 
 ## 自建中心
@@ -29,18 +29,18 @@ node Fleet/hub.cjs "$HOME/Library/Application Support/CodexBarFleet-Hub" init 12
 node Fleet/hub.cjs "$HOME/Library/Application Support/CodexBarFleet-Hub"
 ```
 
-初始化只执行一次。中心在数据目录中生成 `server.json`。为每台客户端分别配置同名设备、对应的独立密钥和中心地址，如 `http://127.0.0.1:47361`。请求和响应以 AES-256-GCM 加密并校验。删除一台设备的密钥后重启中心，可停止该设备后续访问。保留配置和数据库，避免重复初始化。中心默认采集自己的 Codex 记录；不需要时把 collect 改为 false。中心旧记录归属由 trustHome 控制。
+初始化只执行一次。中心在数据目录中生成 `server.json`。初始化时按「全部设备 → 同步设置…」内的实际设备名替换示例中的设备名。为每台客户端分别配置对应的独立密钥和中心地址，如 `http://127.0.0.1:47361`。请求和响应以 AES-256-GCM 加密并校验。删除一台设备的密钥后重启中心，可停止该设备后续访问。保留配置和数据库，避免重复初始化。中心默认采集自己的 Codex 记录；不需要时把 collect 改为 false。中心旧记录归属由 trustHome 控制。
 
 客户端默认每轮完成后间隔 6 秒同步，额度约每两分钟刷新一次。离线时显示最后收到的记录和本机新增请求，重连后自动续传。中心模式的日期按服务器时区，iCloud 按该组的 timezone.txt。价格表随客户端版本更新，组内应使用相同版本。
 
 ## 构建和验证
 
-在 macOS 上从仓库根目录执行。构建脚本按固定版本和 SHA-256 校验 Electron，仅复制列出的程序文件和许可证，产物位于 `.build/fleet/`。视觉检查使用合成数据和临时配置，不读取真实账号。
+在 macOS 上从仓库根目录执行。Mac 构建使用 SwiftPM 和校验过的 Node.js。只安装 Command Line Tools 时需同时具备 macOS 26.5 SDK；构建脚本会在临时副本中展开 SwiftUI 的环境键声明，无需改动依赖检出目录。Windows 构建校验 Electron 压缩包的 SHA-256。产物位于 `.build/fleet/`。Mac 的 `--verify-ui` 从已配对客户端检查原生菜单树和当前用量，将不含账号、项目名的诊断写到应用数据目录下的 `native-ui-check.json`。
 
 ```sh
 node --test Fleet/test/*.test.cjs
 python3 Fleet/build.py
-FLEET_PREVIEW="$PWD/.build/fleet" ".build/fleet/dist-darwin-arm64/CodexBar Fleet.app/Contents/MacOS/Electron" --fixture-ui
+open "$HOME/Applications/CodexBar Fleet.app" --args --verify-ui
 ```
 
 两端都不自动安装原版更新。退出程序后替换应用包即可升级。Mac 客户端数据位于 `~/Library/Application Support/CodexBarFleet`，Windows 位于 `%LOCALAPPDATA%\CodexBarFleet\data`。停用时先在设置里取消登录启动并退出。保留数据目录可以恢复历史。

@@ -282,6 +282,17 @@ enum SpendDashboardSource {
         var inputs = self.pluginInputs(store: store)
         var unavailableSourceIDs: Set<String> = []
         var confirmedEmptySourceIDs: Set<String> = []
+        if FleetClient.enabled, providers.contains(.codex) {
+            if let snapshot = store.tokenSnapshot(for: .codex) {
+                inputs.append(SpendDashboardModel.ProviderInput(
+                    provider: .codex,
+                    displayName: store.metadata(for: .codex).displayName,
+                    snapshot: snapshot,
+                    sourceKind: .native))
+            } else {
+                unavailableSourceIDs.insert(UsageProvider.codex.rawValue)
+            }
+        }
         // Provider-specific by design: spend dashboard
         for provider in providers where provider != .codex {
             // Provider-specific by design: Grok local session tokens are independent of the
@@ -614,6 +625,7 @@ enum SpendDashboardSource {
 
     @MainActor
     static func codexSources(settings: SettingsStore, store: UsageStore) -> [CodexSpendSourceDescriptor] {
+        guard !FleetClient.enabled else { return [] }
         let homes = self.codexHomes(settings: settings, store: store)
         let providerName = store.metadata(for: .codex).displayName
         return homes.enumerated().map { index, home in

@@ -231,6 +231,7 @@ extension UsageStore {
     }
 
     func tokenSnapshot(for provider: UsageProvider) -> CostUsageTokenSnapshot? {
+        if FleetClient.enabled, provider == .codex, self.settings.codexActiveSource != .liveSystem { return nil }
         // Provider-specific by design: never show a previous mapped directory after an account switch or clear.
         if provider == .claude,
            self.claudeTokenCostConfigDirectory != nil ||
@@ -386,6 +387,7 @@ extension UsageStore {
 
     @discardableResult
     func hydrateCachedTokenSnapshots(now: Date = Date()) -> Task<Void, Never>? {
+        guard !FleetClient.enabled else { return nil }
         // Provider-specific by design: only the Codex local ledger hydrates a cached snapshot before the first scan.
         guard self.settings.isCostUsageEffectivelyEnabled(for: .codex),
               self.settings.enabledProvidersOrdered(metadataByProvider: self.providerMetadata).contains(.codex)

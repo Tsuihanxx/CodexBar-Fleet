@@ -24,6 +24,7 @@ extension UsageStore {
     }
 
     func startCodexCostCatchUpIfNeeded(mode: CodexCostCatchUpMode = .automatic) {
+        guard !FleetClient.enabled else { return }
         let scope = self.tokenCostScope(for: .codex)
         let scopeSignature = self.tokenSnapshotScopeSignature(for: .codex)
         if self.codexCostCatchUpTask != nil,

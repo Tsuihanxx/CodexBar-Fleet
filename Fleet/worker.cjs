@@ -3,12 +3,12 @@ const { Store } = require("./store.cjs");
 const { account, quota, scan } = require("./collector.cjs");
 const { exchange, cloud } = require("./sync.cjs");
 const { report } = require("./report.cjs");
-const { dir, config } = workerData;
+const { dir, config, nativeMenu } = workerData;
 let store,
   current,
   cache,
-  selection = "",
-  days = 30,
+  selection = workerData.device || "",
+  days = workerData.days || 30,
   timer,
   active = false,
   force = false;
@@ -19,12 +19,19 @@ function publish(refresh = false) {
   const zone = config.mode === "off" ? config.zone : store.get("zone", config.zone);
   const key = [store.high(), zone, days, selection, Math.floor(Date.now() / 60000)].join("/");
   if (refresh || cache?.key !== key) {
-    const data = report(store, zone, selection, Date.now(), days, config.mode === "off", config.trustHome);
+    const data = report(store, zone, selection, Date.now(), days, config.mode === "off", config.trustHome, nativeMenu);
     cache = { key, data };
   }
   const peers = config.mode === "off" ? {} : store.get("peers", {});
   peers[config.device] = Date.now();
-  parentPort.postMessage({ ...cache.data, status, peers, email: current.email });
+  if (nativeMenu) {
+    const state = JSON.stringify([Object.keys(peers), status.scan, status.syncError]);
+    if (cache.sent === state && !refresh) return;
+    cache.sent = state;
+    parentPort.postMessage({ ...cache.data, status, peers, email: current.email });
+  } else {
+    parentPort.postMessage({ ...cache.data, status, peers, email: current.email });
+  }
 }
 async function sync() {
   try {
@@ -51,12 +58,11 @@ async function tick() {
       current = user;
       store = new Store(dir, user.scope, config.device);
       lastAttempt = 0;
-      selection = "";
       publish();
     }
     const reload = force || Date.now() - lastAttempt > 120000;
     force = false;
-    if (reload) {
+    if (reload && !nativeMenu) {
       lastAttempt = Date.now();
       status.refreshing = true;
       publish();
@@ -79,7 +85,7 @@ async function tick() {
       at: Date.now(),
       records: store.high(),
       scan: status.scan,
-      quotaOK: !status.quotaError,
+      quotaOK: nativeMenu ? undefined : !status.quotaError,
       syncOK: !status.syncError,
       mode: config.mode,
     });
@@ -99,7 +105,7 @@ parentPort.on("message", (msg) => {
     return;
   }
   selection = msg.device || "";
-  days = [7, 30, 90, 180, 365].includes(msg.days) ? msg.days : 30;
-  publish();
+  days = Number.isInteger(msg.days) && msg.days > 0 && msg.days <= 365 ? msg.days : 30;
+  publish(Boolean(nativeMenu));
 });
 tick();

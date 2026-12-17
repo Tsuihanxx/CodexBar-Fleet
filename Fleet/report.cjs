@@ -60,7 +60,16 @@ function combine(rows, strictDevice) {
   return combined;
 }
 
-function report(store, zone, device = "", now = Date.now(), days = 30, localOnly = false, trustHome = true) {
+function report(
+  store,
+  zone,
+  device = "",
+  now = Date.now(),
+  days = 30,
+  localOnly = false,
+  trustHome = true,
+  nativeMenu = false,
+) {
   const keys = dayList(now, zone, days);
   const calendar = new Intl.DateTimeFormat("sv-SE", { timeZone: zone });
   const daily = Object.fromEntries(keys.map((k) => [k, { ...newTotal(), models: {} }]));
@@ -84,6 +93,7 @@ function report(store, zone, device = "", now = Date.now(), days = 30, localOnly
     projects = {},
     sessions = {},
     total = newTotal();
+  const slices = nativeMenu ? [] : undefined;
   let conflicts = 0;
   for (const row of combine(records, trustHome ? null : store.device).values()) {
     if (row.conflict) {
@@ -102,6 +112,11 @@ function report(store, zone, device = "", now = Date.now(), days = 30, localOnly
     add(bucket(projects, row.project), row, amount);
     const session = bucket(sessions, row.session);
     add(session, row, amount);
+    if (nativeMenu) {
+      // AppKit projects its own weekly reset boundaries, including early resets.
+      slices.push([row.at, row.input + row.output, amount]);
+      add(bucket((session.models ??= {}), row.model), row, amount);
+    }
     session.at = Math.max(session.at || 0, row.at);
     session.project = row.project;
     session.device = row.device;
@@ -112,10 +127,11 @@ function report(store, zone, device = "", now = Date.now(), days = 30, localOnly
   }
   const threads = Object.entries(sessions).map(([id, s]) => ({
     ...s,
-    id: id.slice(0, 8),
+    id: nativeMenu ? id : id.slice(0, 8),
     label: projects[s.project].label,
   }));
   return {
+    slices,
     days,
     zone,
     device,
