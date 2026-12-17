@@ -51,6 +51,10 @@ body {
 body.left {
   flex-direction: row-reverse;
 }
+body.bottom {
+  height: 100vh;
+  align-items: flex-end;
+}
 .panel {
   width: 310px;
   flex: none;
@@ -467,7 +471,8 @@ svg text {
 input {
   user-select: text;
 }
-@media (max-height: 720px) {
+/* Use the monitor height, not the previous loading window, to choose density. */
+body.compact {
   .grid {
     margin: 7px 0;
     row-gap: 2px;

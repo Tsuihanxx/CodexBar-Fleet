@@ -14,7 +14,7 @@ ELECTRON = "45.8.0"
 HASHES = {
     "win32-x64": "5fb3a836730c6252f53240e0ba40d0d4bfad652760e8c2975331f4d3329aa025",
 }
-FILES = ("package.json", "main.cjs", "worker.cjs", "preload.cjs", "index.html", "menu.js",
+FILES = ("package.json", "main.cjs", "tray.cjs", "worker.cjs", "preload.cjs", "index.html", "menu.js",
          "menu.css", "pricing.cjs", "sync.cjs", "collector.cjs", "report.cjs", "store.cjs", "fixture.cjs")
 
 

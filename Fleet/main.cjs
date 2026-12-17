@@ -1,8 +1,9 @@
-const { app, BrowserWindow, screen, Tray, nativeImage, ipcMain, shell, dialog } = require("electron");
+const { app, BrowserWindow, screen, Tray, nativeImage, nativeTheme, ipcMain, shell, dialog } = require("electron");
 const { Worker } = require("node:worker_threads");
 const path = require("node:path");
 const fs = require("node:fs");
 const { deviceName } = require("./store.cjs");
+const { popupBounds, quotaLabels } = require("./tray.cjs");
 const mac = process.platform === "darwin";
 const preview = process.argv.includes("--fixture-ui");
 const root = mac
@@ -32,40 +33,37 @@ let win,
   opening = 0,
   choosing = false;
 const width = 310;
-function icon(limits = []) {
-  const size = 36,
-    bitmap = Buffer.alloc(size * size * 4);
-  const bars = limits.length > 1 ? [limits[1], limits[0]] : [limits[0], limits[0]];
-  for (let y = 0; y < size; y++)
-    for (let x = 0; x < size; x++) {
-      const lane = y < 18 ? 0 : 1;
-      const edge = Math.hypot(Math.max(0, Math.abs(x - 17.5) - 11), y - (lane ? 25 : 11));
-      if (edge > 5) continue;
-      const level = bars[lane] ? 1 - bars[lane].used / 100 : 0;
-      const alpha = x < 2 + 32 * level ? 255 : 100;
-      const index = (y * size + x) * 4;
-      bitmap[index] = alpha;
-      bitmap[index + 1] = mac ? alpha : Math.floor(alpha * 0.85);
-      bitmap[index + 2] = mac ? alpha : Math.floor(alpha * 0.29);
-      bitmap[index + 3] = alpha;
-    }
-  const img = nativeImage.createFromBitmap(bitmap, { width: size, height: size, scaleFactor: 2 });
-  if (mac) img.setTemplateImage(true);
-  return img;
+let lastMeter;
+function refreshMeter() {
+  const { session, weekly, value, tooltip } = quotaLabels(latest?.quota?.windows);
+  const dark = nativeTheme.shouldUseDarkColorsForSystemIntegratedUI;
+  const period = latest?.total
+    ? "\n近 " + latest.days + " 天 · " + (latest.total.tokens / 1e6).toFixed(1) + "M tokens"
+    : "";
+  tray.setToolTip((value === null ? "CodexBar Fleet" : "Codex · 剩余额度") + "\n" + tooltip + period);
+  const signature = JSON.stringify([session, weekly, value, dark]);
+  if (signature === lastMeter) return;
+  lastMeter = signature;
+  win.webContents.send("tray-meter", { session, weekly, value, dark });
 }
+ipcMain.on("tray-image", (event, source) => {
+  if (event.sender !== win.webContents || typeof source !== "string" || source.length > 50000) return;
+  const image = nativeImage.createFromDataURL(source);
+  if (image.isEmpty()) return;
+  tray.setImage(image);
+  if (preview) fs.writeFileSync(path.join(process.env.FLEET_PREVIEW || process.cwd(), "tray.png"), image.toPNG());
+});
 function bounds() {
   if (!anchor) return;
-  const area = screen.getDisplayNearestPoint(anchor).workArea;
-  const maxH = Math.min(height, area.height - 8);
-  const w = Math.min(area.width, side ? 2 * width + 1 : width);
-  const left = anchor.x - area.x > area.width / 2;
-  let x = Math.round(anchor.x - width / 2);
-  if (side && left) x -= width + 1;
-  x = Math.max(area.x, Math.min(area.x + area.width - w, x));
-  const y = anchor.y < area.y + area.height / 2 ? area.y + 3 : area.y + area.height - maxH - 3;
-  const rect = { x, y, width: w, height: maxH };
-  if (JSON.stringify(rect) !== JSON.stringify(win.getBounds())) win.setBounds(rect);
-  win.webContents.send("left", left);
+  const display = screen.getDisplayNearestPoint(anchor);
+  const { rect, left } = popupBounds(display, anchor, height, side);
+  const actual = win.getBounds();
+  if (Object.keys(rect).some((key) => actual[key] !== rect[key])) win.setBounds(rect);
+  win.webContents.send("position", {
+    left,
+    compact: display.workArea.height <= 780,
+    bottom: anchor.y >= display.bounds.y + display.bounds.height / 2,
+  });
 }
 function show(force = false) {
   if (win.isVisible() && !force) {
@@ -74,7 +72,7 @@ function show(force = false) {
   }
   const t = tray.getBounds();
   anchor = t.width
-    ? { x: Math.round(t.x + t.width / 2), y: Math.round(t.y + t.height / 2) }
+    ? { x: Math.round(t.x + t.width / 2), y: Math.round(t.y + t.height / 2), height: t.height }
     : screen.getCursorScreenPoint();
   side = false;
   opening = Date.now();
@@ -85,14 +83,7 @@ function show(force = false) {
 }
 function update(data) {
   latest = data;
-  const limits = data.quota?.windows;
-  tray.setImage(icon(limits));
-  tray.setToolTip(
-    limits?.length
-      ? "Codex · 剩余 " + (100 - limits[0].used).toFixed(0) + "% · " + (data.total.tokens / 1e6).toFixed(1) + "M"
-      : "CodexBar Fleet",
-  );
-  if (mac) tray.setTitle(limits?.length ? Math.round(100 - limits[0].used) + "%" : "");
+  refreshMeter();
   win.webContents.send("data", data);
   if (verify && data.status?.synced && data.quota && !data.status.syncError) {
     verify = false;
@@ -217,7 +208,7 @@ else {
   app.whenReady().then(async () => {
     app.dock?.hide();
     if (!preview && process.argv.includes("--enable-login")) app.setLoginItemSettings({ openAtLogin: true });
-    tray = new Tray(icon());
+    tray = new Tray(nativeImage.createEmpty());
     tray.setToolTip("CodexBar Fleet");
     win = new BrowserWindow({
       width,
@@ -246,9 +237,16 @@ else {
       if (input.type === "keyDown" && input.key === "Escape") win.hide();
     });
     await win.loadFile(path.join(__dirname, "index.html"));
+    refreshMeter();
+    nativeTheme.on("updated", refreshMeter);
+    screen.on("display-metrics-changed", () => {
+      if (win.isVisible() && !preview) bounds();
+    });
     tray.on("click", () => show());
     tray.on("right-click", () => show(true));
-    if (preview) await require("./fixture.cjs").capture(win, update);
+    if (process.argv.includes("--tray-proof") && preview)
+      await require("./fixture.cjs").checkTray(win, tray, update, show);
+    else if (preview) await require("./fixture.cjs").capture(win, update);
     else {
       await start();
       if (process.argv.includes("--show") || (!config.onboarded && !config.scope)) show(true);

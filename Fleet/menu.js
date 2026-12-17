@@ -563,6 +563,7 @@ function update(next) {
   data = next;
   if (!config) return;
   render();
+  layout();
   if (view && !settingsOpen && !$("#search")?.value && document.activeElement !== $("#search")) {
     if (!data?.total) closeDetail();
     else if (change || panel.scrollTop === 0) openDetail(view);
@@ -574,7 +575,11 @@ listen("reset", () => {
     $("main").scrollTop = 0;
   }
 });
-listen("left", (left) => document.body.classList.toggle("left", left));
+listen("position", ({ left, bottom, compact }) => {
+  document.body.classList.toggle("compact", compact);
+  document.body.classList.toggle("left", left);
+  document.body.classList.toggle("bottom", bottom);
+});
 listen("data", update);
 send("init").then((result) => {
   config = result.config;

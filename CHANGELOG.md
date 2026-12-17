@@ -4,6 +4,7 @@
 
 ### Added
 
+- Fleet for Windows: show remaining quota in the tray icon and keep the popup above the taskbar, even with auto-hide.
 - Fleet: use the upstream macOS status menu, native plan and cost submenus, and SwiftUI charts with the shared device ledger.
 - Fleet: add a standalone Codex subscription tray client for macOS and Windows with deduplicated usage, a private hub, and optional shared-folder sync.
 - Network: add an opt-in HTTP/HTTPS/SOCKS5 proxy for CodexBar's own requests (Settings → General, applied after restart). Local destinations stay direct, and the CLI honors the standard proxy environment variables (#5472, #5248). Thanks @placenameday!

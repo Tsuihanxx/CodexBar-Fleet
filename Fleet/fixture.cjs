@@ -93,4 +93,44 @@ async function capture(win, update) {
     app.exit(1);
   }
 }
-module.exports = { capture };
+async function checkTray(win, tray, update, show) {
+  const { screen } = require("electron");
+  const report = {};
+  try {
+    const sample = fixture();
+    sample.quota.windows[0].used = 13;
+    update(sample);
+    await delay(250);
+    show(true);
+    const display = screen.getDisplayMatching(win.getBounds());
+    report.display = { bounds: display.bounds, area: display.workArea, dpi: display.scaleFactor };
+    report.tray = tray.getBounds();
+    report.panels = [];
+    for (const name of ["main", "plan", "cost", "settings", "closed"]) {
+      if (name !== "main") {
+        const command =
+          name === "closed" ? "closeDetail()" : "document.querySelector('[data-act=" + name + "]').click()";
+        await win.webContents.executeJavaScript(command);
+      }
+      await delay(250);
+      const rect = win.getBounds();
+      const physical = screen.dipToScreenRect(win, rect);
+      report.panels.push({ name, rect, physical });
+      const bottom = display.bounds.y + display.bounds.height;
+      const workBottom = display.workArea.y + display.workArea.height;
+      const taskbarTop = bottom - workBottom < 8 ? bottom - 48 : workBottom;
+      if (rect.y + rect.height > taskbarTop || rect.height < Math.min(720, display.workArea.height - 60))
+        throw Error("Popup exceeds usable screen bounds or is unexpectedly short: " + name);
+      if (name === "main" || name === "cost") {
+        const image = await win.webContents.capturePage();
+        fs.writeFileSync(name + ".png", image.toPNG());
+      }
+    }
+    win.hide();
+  } catch (error) {
+    report.error = error.message;
+  }
+  fs.writeFileSync("bounds.json", JSON.stringify(report, null, 2));
+  app.exit(report.error ? 1 : 0);
+}
+module.exports = { capture, checkTray };
