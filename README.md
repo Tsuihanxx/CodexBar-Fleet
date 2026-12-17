@@ -1,3 +1,20 @@
+# CodexBar Fleet
+
+在 Mac 菜单栏或 Windows 托盘查看同一 ChatGPT 订阅的 Codex 用量。Fleet 会合并多台设备的本地记录，按请求去重，展示 Token、API 等价费用和历史图表。账号额度直接读取服务端数值。
+
+**[下载 CodexBar Fleet](https://github.com/Tsuihanxx/CodexBar/releases/latest)** · [安装与同步说明](https://github.com/Tsuihanxx/CodexBar/blob/main/Fleet/README.md)
+
+| 系统 | 下载文件 | 签名状态 |
+| --- | --- | --- |
+| macOS 14+，Apple Silicon（M 系列） | [Mac 0.2.1](https://github.com/Tsuihanxx/CodexBar/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.2.1-darwin-arm64.zip) | 本地签名，未做 Apple 公证 |
+| Windows x64 | [Windows 0.1.2](https://github.com/Tsuihanxx/CodexBar/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.1.2-win32-x64.zip) | 未签名 |
+
+**两台 Mac 不需要服务器。** 两台都登录同一个 Apple 账户和同一个 ChatGPT 订阅，安装 Fleet 后，在菜单栏选择「全部设备 → 同步设置… → iCloud Drive」。点「保存」，选同一个私人 iCloud Drive 文件夹。另一台等文件同步后再选择这个文件夹。
+
+Fleet 是 [steipete/CodexBar](https://github.com/steipete/CodexBar) 的独立分支。下方保留上游说明，其中的下载链接和 Homebrew 命令安装的是原版。
+
+---
+
 # CodexBar 🎚️ — May your tokens never run out.
 
 > Every AI coding limit, in your menu bar.
