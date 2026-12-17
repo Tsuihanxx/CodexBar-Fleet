@@ -12,11 +12,6 @@ ipcRenderer.on("tray-meter", (_event, { session, weekly, value, dark }) => {
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = 64;
   const ctx = canvas.getContext("2d");
-  // Transparent taskbars can show a light wallpaper even in dark mode.
-  ctx.fillStyle = dark ? "rgba(16,20,26,.83)" : "rgba(250,250,250,.86)";
-  ctx.beginPath();
-  ctx.roundRect(0, 0, 64, 64, 10);
-  ctx.fill();
   ctx.fillStyle = dark ? "#ffffff" : "#111317";
   ctx.textAlign = "center";
   ctx.textBaseline = "alphabetic";
