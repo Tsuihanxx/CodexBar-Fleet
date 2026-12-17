@@ -4,7 +4,7 @@ Mac 版直接使用原项目的 AppKit 菜单、SwiftUI 图表和设置窗口。
 
 ## 使用
 
-从 [Fleet 发布页](https://github.com/Tsuihanxx/CodexBar/releases/latest) 下载系统对应的 ZIP。两个平台版本号不同，使用同一套同步协议。发布页的 `SHA256SUMS` 可用于核对下载文件。
+从 [Fleet 发布页](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/latest) 下载系统对应的 ZIP。两个平台版本号不同，使用同一套同步协议。发布页的 `SHA256SUMS` 可用于核对下载文件。
 
 Mac 请解压 Apple Silicon 版，放到「应用程序」后打开。Windows x64 请完整解压，运行文件夹里的 `CodexBarFleet.exe`。Mac 包只有本地签名，未做 Apple 公证，Windows 包未签名。两个包都不含个人数据、配对密钥或运行数据库。
 

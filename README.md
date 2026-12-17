@@ -2,12 +2,12 @@
 
 在 Mac 菜单栏或 Windows 托盘查看同一 ChatGPT 订阅的 Codex 用量。Fleet 会合并多台设备的本地记录，按请求去重，展示 Token、API 等价费用和历史图表。账号额度直接读取服务端数值。
 
-**[下载 CodexBar Fleet](https://github.com/Tsuihanxx/CodexBar/releases/latest)** · [安装与同步说明](https://github.com/Tsuihanxx/CodexBar/blob/main/Fleet/README.md)
+**[下载 CodexBar Fleet](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/latest)** · [安装与同步说明](https://github.com/Tsuihanxx/CodexBar-Fleet/blob/main/Fleet/README.md)
 
 | 系统 | 下载文件 | 签名状态 |
 | --- | --- | --- |
-| macOS 14+，Apple Silicon（M 系列） | [Mac 0.2.1](https://github.com/Tsuihanxx/CodexBar/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.2.1-darwin-arm64.zip) | 本地签名，未做 Apple 公证 |
-| Windows x64 | [Windows 0.1.2](https://github.com/Tsuihanxx/CodexBar/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.1.2-win32-x64.zip) | 未签名 |
+| macOS 14+，Apple Silicon（M 系列） | [Mac 0.2.1](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.2.1-darwin-arm64.zip) | 本地签名，未做 Apple 公证 |
+| Windows x64 | [Windows 0.1.2](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.1.2-win32-x64.zip) | 未签名 |
 
 **两台 Mac 不需要服务器。** 两台都登录同一个 Apple 账户和同一个 ChatGPT 订阅，安装 Fleet 后，在菜单栏选择「全部设备 → 同步设置… → iCloud Drive」。点「保存」，选同一个私人 iCloud Drive 文件夹。另一台等文件同步后再选择这个文件夹。
 
@@ -18,7 +18,16 @@
 | <a href="https://github.com/Tsuihanxx"><img src="https://avatars.githubusercontent.com/u/182429974?v=4&amp;s=80" width="36" height="36" align="middle" alt="Tsuihanxx"> @Tsuihanxx</a> | 提出跨设备统计需求，确定界面和统计口径，实际使用并验收。 |
 | <a href="https://github.com/codex"><img src="https://avatars.githubusercontent.com/u/267193182?v=4&amp;s=80" width="36" height="36" align="middle" alt="Codex"> @codex</a> | OpenAI 编程助手，负责 Fleet 的跨设备同步、客户端实现和测试。 |
 
-Fleet 是 [steipete/CodexBar](https://github.com/steipete/CodexBar) 的独立分支。下方保留上游说明，其中的下载链接和 Homebrew 命令安装的是原版。
+## 项目来源与版权
+
+CodexBar Fleet 是基于 [steipete/CodexBar](https://github.com/steipete/CodexBar) 的独立项目。上游源码基线为 [`1a9a8cba8`](https://github.com/steipete/CodexBar/tree/1a9a8cba8b445d351b10a263bbe7317e8b0cd486)，保留原作者 Peter Steinberger 的版权声明和 [MIT 许可证](LICENSE)。
+
+> Copyright (c) 2026 Peter Steinberger
+
+本仓库从上游源码快照起步，接续 Fleet 的开发记录。完整上游历史和原始 Fleet 提交仍可在[原 Fork](https://github.com/Tsuihanxx/CodexBar) 查阅。下方上游文档中的下载链接和 Homebrew 命令安装的是原版。
+
+<details>
+<summary>展开原版 CodexBar 说明</summary>
 
 ---
 
@@ -369,3 +378,5 @@ Inspired by [ccusage](https://github.com/ryoppippi/ccusage) (MIT), specifically 
 
 ## License
 MIT • Peter Steinberger ([steipete](https://twitter.com/steipete))
+
+</details>

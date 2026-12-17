@@ -116,7 +116,7 @@ const links = {
   usage: "https://chatgpt.com/codex/settings/usage",
   status: "https://status.openai.com/",
   login: "https://chatgpt.com/codex",
-  github: "https://github.com/Tsuihanxx/CodexBar",
+  github: "https://github.com/Tsuihanxx/CodexBar-Fleet",
 };
 function settings() {
   const { key, scope: _scope, ...visible } = config;
