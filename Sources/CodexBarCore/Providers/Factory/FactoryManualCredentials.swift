@@ -1,0 +1,42 @@
+import Foundation
+
+extension FactoryStatusProbe {
+    struct ManualCredentials {
+        let cookieHeader: String?
+        let bearerToken: String?
+    }
+
+    static func manualCredentials(from raw: String) -> ManualCredentials? {
+        let normalizedCookieHeader = CookieHeaderNormalizer.normalize(raw)
+        let cookieHeader = normalizedCookieHeader.flatMap {
+            CookieHeaderNormalizer.pairs(from: $0).isEmpty ? nil : $0
+        }
+        let bearerToken = CookieHeaderNormalizer.extractHeader(
+            from: raw,
+            patterns: [#"(?i)(?:authorization\s*:\s*)?bearer\s+([A-Za-z0-9._~+/=-]+)"#])
+            ?? normalizedCookieHeader.flatMap(self.bearerToken(fromHeader:))
+            ?? self.bareBearerToken(from: raw)
+        guard cookieHeader != nil || bearerToken != nil else { return nil }
+        return ManualCredentials(cookieHeader: cookieHeader, bearerToken: bearerToken)
+    }
+
+    static func bearerToken(fromHeader cookieHeader: String) -> String? {
+        for pair in CookieHeaderNormalizer.pairs(from: cookieHeader) where pair.name == "access-token" {
+            let token = pair.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty { return token }
+        }
+        return nil
+    }
+
+    private static func bareBearerToken(from token: String) -> String? {
+        guard !token.contains("="),
+              !token.contains(";"),
+              !token.contains(" "),
+              !token.contains("\n"),
+              token.count >= 40 || token.split(separator: ".").count >= 3
+        else {
+            return nil
+        }
+        return token
+    }
+}

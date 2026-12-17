@@ -1,0 +1,97 @@
+import AppKit
+import CodexBarCore
+import SwiftUI
+import Testing
+@testable import CodexBar
+@testable import CodexBarCLI
+
+@MainActor
+struct LongCatQuotaPresentationTests {
+    private static let now = Date(timeIntervalSince1970: 1_790_000_000)
+
+    private func snapshot(hasExpiry: Bool) -> UsageSnapshot {
+        UsageSnapshot(
+            primary: RateWindow(usedPercent: 25, windowMinutes: nil, resetsAt: nil, resetDescription: "250/1000"),
+            secondary: RateWindow(
+                usedPercent: 60,
+                windowMinutes: nil,
+                resetsAt: hasExpiry ? Self.now.addingTimeInterval(7200) : nil,
+                resetDescription: "Fuel pack: 200/500"),
+            updatedAt: Self.now,
+            identity: ProviderIdentitySnapshot(
+                providerID: .longcat,
+                accountEmail: nil,
+                accountOrganization: nil,
+                loginMethod: nil))
+    }
+
+    private func model(_ snapshot: UsageSnapshot) throws -> UsageMenuCardView.Model {
+        let metadata = try #require(ProviderDefaults.metadata[.longcat])
+        return UsageMenuCardView.Model.make(.init(
+            provider: .longcat,
+            metadata: metadata,
+            snapshot: snapshot,
+            credits: nil,
+            creditsError: nil,
+            dashboardError: nil,
+            tokenSnapshot: nil,
+            tokenError: nil,
+            account: AccountInfo(email: nil, plan: nil),
+            isRefreshing: false,
+            lastError: nil,
+            usageBarsShowUsed: false,
+            resetTimeDisplayStyle: .countdown,
+            tokenCostUsageEnabled: false,
+            showOptionalCreditsAndExtraUsage: true,
+            hidePersonalInfo: false,
+            now: Self.now))
+    }
+
+    @Test(arguments: [false, true])
+    func `quota counts remain details alongside actual fuel expiry`(hasExpiry: Bool) throws {
+        let snapshot = self.snapshot(hasExpiry: hasExpiry)
+        let model = try self.model(snapshot)
+        let primary = try #require(model.metrics.first { $0.id == "primary" })
+        let fuel = try #require(model.metrics.first { $0.id == "secondary" })
+        #expect(primary.percent == 75)
+        #expect(primary.detailText == "250/1000")
+        #expect(primary.resetText == nil)
+        #expect(fuel.percent == 40)
+        #expect(fuel.detailText == "Fuel pack: 200/500")
+        #expect(fuel.resetText == (hasExpiry ? "Resets in 2h" : nil))
+    }
+
+    @Test(arguments: [false, true])
+    func `CLI text and cards keep balances separate from expiry`(hasExpiry: Bool) throws {
+        let snapshot = self.snapshot(hasExpiry: hasExpiry)
+        let metadata = ProviderDescriptorRegistry.descriptor(for: .longcat).metadata
+        let card = CLICardsRenderer.makeCard(CLICardBuildInput(
+            provider: .longcat,
+            snapshot: snapshot,
+            credits: nil,
+            source: "web",
+            status: nil,
+            notes: [],
+            useColor: false,
+            resetStyle: .countdown,
+            weeklyWorkDays: nil,
+            now: Self.now))
+        let primary = try #require(card.metrics.first { $0.label == metadata.sessionLabel })
+        let fuel = try #require(card.metrics.first { $0.label == metadata.weeklyLabel })
+        #expect(primary.detailText == "250/1000")
+        #expect(primary.resetText == nil)
+        #expect(fuel.detailText == "Fuel pack: 200/500")
+        #expect(fuel.resetText == (hasExpiry ? "⏳ Resets in 2h" : nil))
+
+        let output = CLIRenderer.renderText(
+            provider: .longcat,
+            snapshot: snapshot,
+            credits: nil,
+            context: RenderContext(header: "LongCat", status: nil, useColor: false, resetStyle: .countdown),
+            now: Self.now)
+        #expect(output.contains("250/1000"))
+        #expect(output.contains("Fuel pack: 200/500"))
+        #expect(!output.contains("Resets 250/") && !output.contains("Resets Fuel pack:"))
+        #expect(output.contains("Resets in 2h") == hasExpiry)
+    }
+}

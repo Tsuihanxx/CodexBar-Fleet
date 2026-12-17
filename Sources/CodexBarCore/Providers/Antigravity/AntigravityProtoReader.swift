@@ -1,0 +1,308 @@
+import Foundation
+
+/// Decodes only the independently recorded generation layout; no inferred opaque timestamps.
+struct AntigravityProtoReader {
+    private let bytes: ArraySlice<UInt8>
+    private var offset: Int
+
+    private init(slice: ArraySlice<UInt8>) {
+        self.bytes = slice
+        self.offset = slice.startIndex
+    }
+
+    struct ParsedUsage: Equatable, Sendable, Codable {
+        var newInput = 0
+        var cacheRead = 0
+        var output = 0
+        var reasoning = 0
+        var responseID: String?
+        /// Field 1: the model enum ID (e.g. 1298 for `gemini-3.7-flash`). Validated and kept for
+        /// copied-row identity; never counted as tokens. Absent for JSONL-sourced usage.
+        var modelID: Int?
+        fileprivate var botIdentifier = AuxiliaryIdentifier()
+
+        var botID: String? {
+            self.botIdentifier.value
+        }
+    }
+
+    struct ParsedTurn: Equatable, Sendable, Codable {
+        var usage: ParsedUsage?
+        var timestampMs: Int64?
+        var model: String?
+        var label: String?
+        var stepUUID: String?
+    }
+
+    private struct Timestamp {
+        var seconds: UInt64?
+        var nanos: UInt64 = 0
+
+        var milliseconds: Int64? {
+            self.seconds.map { Int64($0) * 1000 + Int64(self.nanos) / 1_000_000 }
+        }
+    }
+
+    struct Field {
+        let number: Int
+        let data: ArraySlice<UInt8>?
+        let value: UInt64?
+
+        func message() throws -> ArraySlice<UInt8> {
+            guard let data else { throw AntigravityLocalReader.ScanFailure.invalid }
+            return data
+        }
+
+        func integer() throws -> UInt64 {
+            guard let value else { throw AntigravityLocalReader.ScanFailure.invalid }
+            return value
+        }
+
+        func counter() throws -> Int {
+            guard let value = try Int(exactly: self.integer()) else {
+                throw AntigravityLocalReader.ScanFailure.invalid
+            }
+            return value
+        }
+
+        func string() throws -> String? {
+            guard let text = try String(bytes: self.message(), encoding: .utf8) else {
+                throw AntigravityLocalReader.ScanFailure.invalid
+            }
+            // Preserve raw identities for conflict detection; whitespace-only optional fields are absent.
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
+    }
+
+    fileprivate struct AuxiliaryIdentifier: Equatable, Sendable, Codable {
+        private(set) var value: String?
+        private var isValid = true
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            // Parser invalidity is not part of finalized event identity or copied-row deduplication.
+            lhs.value == rhs.value
+        }
+
+        mutating func read(_ field: Field) throws {
+            do {
+                let value = try field.string()
+                if self.isValid {
+                    self.value = value
+                }
+            } catch AntigravityLocalReader.ScanFailure.invalid {
+                self.invalidate()
+            }
+        }
+
+        mutating func invalidate() {
+            self.value = nil
+            self.isValid = false
+        }
+    }
+
+    private mutating func readVarint() throws -> UInt64 {
+        var result: UInt64 = 0
+        for index in 0..<10 {
+            guard self.offset < self.bytes.endIndex else { break }
+            let byte = self.bytes[self.offset]
+            self.offset += 1
+            if index == 9, byte > 1 {
+                break
+            }
+            result |= UInt64(byte & 0x7F) << (index * 7)
+            if byte & 0x80 == 0 {
+                return result
+            }
+        }
+        throw AntigravityLocalReader.ScanFailure.invalid
+    }
+
+    private mutating func nextField() throws -> Field {
+        let tag = try self.readVarint()
+        guard tag >> 3 > 0, tag >> 3 <= 536_870_911 else { throw AntigravityLocalReader.ScanFailure.invalid }
+        let number = Int(tag >> 3)
+        let wire = Int(tag & 7)
+        if wire == 0 {
+            return try Field(number: number, data: nil, value: self.readVarint())
+        }
+        let count: Int? = switch wire {
+        case 1: 8
+        case 2: try Int(exactly: self.readVarint())
+        case 5: 4
+        default: nil
+        }
+        guard let count, count <= self.bytes.endIndex - self.offset else {
+            throw AntigravityLocalReader.ScanFailure.invalid
+        }
+        let end = self.offset + count
+        let data = self.bytes[self.offset..<end]
+        self.offset = end
+        return Field(number: number, data: wire == 2 ? data : nil, value: nil)
+    }
+
+    private static func fields(
+        _ bytes: ArraySlice<UInt8>,
+        checkCancellation: () throws -> Void,
+        visit: (Field) throws -> Void) throws
+    {
+        var reader = Self(slice: bytes)
+        while reader.offset < reader.bytes.endIndex {
+            try checkCancellation()
+            try visit(reader.nextField())
+        }
+    }
+
+    static func parseTurn(
+        _ rootBytes: [UInt8],
+        checkCancellation: () throws -> Void = {}) throws -> ParsedTurn?
+    {
+        var turn = ParsedTurn()
+        var time = Timestamp()
+        var foundChat = false
+        do {
+            // Repeated singular messages merge, scalars use last-one-wins. Every occurrence is validated.
+            try self.fields(rootBytes[...], checkCancellation: checkCancellation) { field in
+                switch field.number {
+                case 1:
+                    foundChat = true
+                    try self.parseChat(
+                        field.message(), turn: &turn, time: &time, checkCancellation: checkCancellation)
+                case 4:
+                    turn.stepUUID = try field.string()
+                default:
+                    break
+                }
+            }
+            guard foundChat else { return nil }
+            turn.timestampMs = time.milliseconds
+            return turn
+        } catch AntigravityLocalReader.ScanFailure.invalid {
+            return nil
+        }
+    }
+
+    struct StepMetadata: Equatable, Sendable {
+        var stepUUID: String?
+        var botID: String?
+        var timestampMs: Int64?
+    }
+
+    static func parseStepMetadata(
+        _ bytes: [UInt8],
+        checkCancellation: () throws -> Void = {}) throws -> StepMetadata?
+    {
+        var stepUUID: String?
+        var botIdentifier = AuxiliaryIdentifier()
+        var time = Timestamp()
+        var timestampIsValid = true
+        do {
+            try self.fields(bytes[...], checkCancellation: checkCancellation) { field in
+                switch field.number {
+                case 1:
+                    do {
+                        try self.parseTimestampField(
+                            field.message(), time: &time, checkCancellation: checkCancellation)
+                    } catch AntigravityLocalReader.ScanFailure.invalid {
+                        timestampIsValid = false
+                    }
+                case 9:
+                    // Malformed auxiliary IDs disable exact matching, even if a later envelope is valid.
+                    do {
+                        try self.fields(field.message(), checkCancellation: checkCancellation) { subfield in
+                            if subfield.number == 7 {
+                                try botIdentifier.read(subfield)
+                            }
+                        }
+                    } catch AntigravityLocalReader.ScanFailure.invalid {
+                        botIdentifier.invalidate()
+                    }
+                case 12:
+                    stepUUID = try field.string()
+                default:
+                    break
+                }
+            }
+            let ms = timestampIsValid ? time.milliseconds : nil
+            return StepMetadata(stepUUID: stepUUID, botID: botIdentifier.value, timestampMs: ms)
+        } catch AntigravityLocalReader.ScanFailure.invalid {
+            return nil
+        }
+    }
+
+    private static func parseChat(
+        _ bytes: ArraySlice<UInt8>,
+        turn: inout ParsedTurn,
+        time: inout Timestamp,
+        checkCancellation: () throws -> Void) throws
+    {
+        try self.fields(bytes, checkCancellation: checkCancellation) { field in
+            switch field.number {
+            case 4:
+                var usage = turn.usage ?? ParsedUsage()
+                try self.parseUsage(field.message(), usage: &usage, checkCancellation: checkCancellation)
+                turn.usage = usage
+            case 9:
+                try self.parseGeneration(field.message(), time: &time, checkCancellation: checkCancellation)
+            case 19: turn.model = try field.string()
+            case 21: turn.label = try field.string()
+            default: break
+            }
+        }
+    }
+
+    private static func parseUsage(
+        _ bytes: ArraySlice<UInt8>,
+        usage: inout ParsedUsage,
+        checkCancellation: () throws -> Void) throws
+    {
+        try self.fields(bytes, checkCancellation: checkCancellation) { field in
+            switch field.number {
+            case 1:
+                // Field 1 is the model enum ID (e.g. 1298 for gemini-3.7-flash), not a token count.
+                // Keep it for copied-row identity so two rows differing only here still conflict,
+                // but never add it to input or total tokens.
+                usage.modelID = try field.counter()
+            case 2: usage.newInput = try field.counter()
+            case 5: usage.cacheRead = try field.counter()
+            case 7: try usage.botIdentifier.read(field)
+            case 9: usage.reasoning = try field.counter()
+            case 10: usage.output = try field.counter()
+            case 11: usage.responseID = try field.string()
+            default: break
+            }
+        }
+    }
+
+    private static func parseTimestampField(
+        _ bytes: ArraySlice<UInt8>,
+        time: inout Timestamp,
+        checkCancellation: () throws -> Void) throws
+    {
+        try self.fields(bytes, checkCancellation: checkCancellation) { stamp in
+            switch stamp.number {
+            case 1:
+                let seconds = try stamp.integer()
+                guard seconds > 0, seconds <= 253_402_300_799 else {
+                    throw AntigravityLocalReader.ScanFailure.invalid
+                }
+                time.seconds = seconds
+            case 2:
+                let nanos = try stamp.integer()
+                guard nanos <= 999_999_999 else { throw AntigravityLocalReader.ScanFailure.invalid }
+                time.nanos = nanos
+            default: break
+            }
+        }
+    }
+
+    private static func parseGeneration(
+        _ bytes: ArraySlice<UInt8>,
+        time: inout Timestamp,
+        checkCancellation: () throws -> Void) throws
+    {
+        try self.fields(bytes, checkCancellation: checkCancellation) { field in
+            guard field.number == 4 else { return }
+            try self.parseTimestampField(field.message(), time: &time, checkCancellation: checkCancellation)
+        }
+    }
+}

@@ -1,0 +1,623 @@
+import CodexBarCore
+import Foundation
+
+struct CodexUIErrorMapper {
+    static func userFacingMessage(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+        if self.isAlreadyUserFacing(lower: lower) {
+            return trimmed
+        }
+
+        if let cachedMessage = self.cachedMessage(raw: trimmed, lower: lower) {
+            return cachedMessage
+        }
+
+        if self.looksCodexCLIMissing(lower: lower) {
+            return L("Codex CLI missing. Install via `npm i -g @openai/codex` (or bun install) and restart.")
+        }
+
+        if self.looksCodexCLILoginRequired(lower: lower) {
+            return L("Codex CLI is not signed in. Run `codex login --device-auth`, then refresh.")
+        }
+
+        if self.looksExpired(lower: lower) {
+            return L("Codex session expired. Sign in again.")
+        }
+
+        if lower.contains("frame load interrupted") {
+            return L("OpenAI web refresh was interrupted. Refresh OpenAI cookies and try again.")
+        }
+
+        if lower.contains("nsurlerrordomain") {
+            if lower.contains("timed out") || lower.contains("error -1001") {
+                return L("OpenAI web refresh timed out. Refresh OpenAI cookies and try again.")
+            }
+
+            return L(
+                "OpenAI web refresh hit a network error. " +
+                    "Check your connection, then refresh OpenAI cookies and try again.")
+        }
+
+        if self.looksInternalTransport(lower: lower) {
+            return L("Codex usage is temporarily unavailable. Try refreshing.")
+        }
+
+        return trimmed
+    }
+
+    private static func cachedMessage(raw: String, lower: String) -> String? {
+        guard let marker = raw.range(of: " Cached values from ") else { return nil }
+        let prefixes = ["last codex credits refresh failed:", "last openai dashboard refresh failed:"]
+        guard let prefix = prefixes.first(where: { lower.hasPrefix($0) }) else { return nil }
+
+        func clean(_ part: Substring) -> String {
+            var text = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasSuffix(".") { text.removeLast() }
+            return text
+        }
+
+        let message = clean(raw[..<marker.lowerBound].dropFirst(prefix.count))
+        guard let base = self.userFacingMessage(message) else { return nil }
+        let stamp = clean(raw[marker.upperBound...])
+        return "\(base) \(L("Cached values from %@.", stamp))"
+    }
+
+    private static func isAlreadyUserFacing(lower: String) -> Bool {
+        lower.contains("openai cookies are for")
+            || lower.contains("sign in to chatgpt.com")
+            || lower.contains("requires a signed-in chatgpt.com session")
+            || lower.contains("managed codex account data is unavailable")
+            || lower.contains("selected managed codex account is unavailable")
+            || lower.contains("codex credits are still loading")
+            || lower.contains("codex account changed; importing browser cookies")
+            || lower.contains("codex cli is not signed in.")
+            || lower.contains("chatgpt rate limits are unavailable.")
+            || lower.contains("codex session expired. sign in again.")
+            || lower.contains("openai web refresh timed out. refresh openai cookies and try again.")
+            || lower.contains(
+                "openai web refresh hit a network error. "
+                    + "check your connection, then refresh openai cookies and try again.")
+            || lower.contains("codex usage is temporarily unavailable. try refreshing.")
+    }
+
+    private static func looksCodexCLIMissing(lower: String) -> Bool {
+        lower.contains("codex cli missing")
+            || lower.contains("codex cli not found")
+            || lower.contains("missing cli codex")
+            || lower.contains("missing cli 'codex'")
+            || lower.contains("missing cli \"codex\"")
+            || (lower.contains("binary not found") && lower.contains("codex"))
+    }
+
+    private static func looksCodexCLILoginRequired(lower: String) -> Bool {
+        lower.contains("codex account authentication required")
+            || lower.contains("account authentication required to read rate limits")
+            || lower.contains("requiresopenaiauth")
+    }
+
+    private static func looksExpired(lower: String) -> Bool {
+        lower.contains("token_expired")
+            || lower.contains("authentication token is expired")
+            || lower.contains("oauth token has expired")
+            || lower.contains("please try signing in again")
+            || lower.contains("please sign in again")
+            || (lower.contains("401") && lower.contains("unauthorized"))
+    }
+
+    private static func looksInternalTransport(lower: String) -> Bool {
+        lower.contains("codex connection failed")
+            || lower.contains("failed to fetch codex rate limits")
+            || lower.contains("/backend-api/")
+            || lower.contains("content-type=")
+            || lower.contains("body=")
+            || lower.contains("get https://")
+            || lower.contains("get http://")
+            || lower.contains("returned invalid data")
+    }
+}
+
+struct CodexConsumerProjection {
+    enum Surface {
+        case liveCard
+        case overrideCard
+        case widget
+        case menuBar
+    }
+
+    enum RateLane: String, CaseIterable {
+        case session
+        case weekly
+        case monthly
+    }
+
+    static let sessionWindowMinutes = 5 * 60
+    static let weeklyWindowMinutes = 7 * 24 * 60
+    static let monthlyWindowMinutes = 30 * 24 * 60
+
+    enum SupplementalMetric: String {
+        case codeReview
+    }
+
+    struct PlanUtilizationLane {
+        let role: PlanUtilizationSeriesName
+        let window: RateWindow
+    }
+
+    enum DashboardVisibility {
+        case hidden
+        case displayOnly
+        case attached
+    }
+
+    struct CreditsProjection {
+        let snapshot: CreditsSnapshot?
+        let userFacingError: String?
+
+        var remaining: Double? {
+            self.snapshot?.displayRemaining
+        }
+    }
+
+    struct UserFacingErrors {
+        let usage: String?
+        let credits: String?
+        let dashboard: String?
+    }
+
+    struct Context {
+        let snapshot: UsageSnapshot?
+        let rawUsageError: String?
+        let liveCredits: CreditsSnapshot?
+        let rawCreditsError: String?
+        let liveDashboard: OpenAIDashboardSnapshot?
+        let rawDashboardError: String?
+        let dashboardAttachmentAuthorized: Bool
+        let dashboardRequiresLogin: Bool
+        let now: Date
+        var showOptionalCreditsAndExtraUsage = true
+    }
+
+    enum MenuBarFallback {
+        case none
+        case creditsBalance
+    }
+
+    let visibleRateLanes: [RateLane]
+    let supplementalMetrics: [SupplementalMetric]
+    let dashboardVisibility: DashboardVisibility
+    let credits: CreditsProjection?
+    let userFacingErrors: UserFacingErrors
+    let canShowBuyCredits: Bool
+    let hasUsageBreakdown: Bool
+    let hasCreditsHistory: Bool
+    let extraUsageCost: ProviderCostSnapshot?
+    let monthlyCreditsUsed: Double?
+
+    private let rateCandidatesByLane: [RateLane: AutomaticQuotaSelection.Candidate]
+    private let codeReviewRemainingPercent: Double?
+    private let codeReviewLimit: RateWindow?
+    private let evaluationTime: Date
+
+    static func make(surface: Surface, context: Context) -> CodexConsumerProjection {
+        // Account cards can show their credit quota; standalone balance and dashboard sections stay hidden.
+        let allowsLiveAdjuncts = surface != .overrideCard
+        let dashboardVisibility = self.dashboardVisibility(surface: surface, context: context)
+        let dashboard = dashboardVisibility == .attached ? context.liveDashboard : nil
+        let cardDashboard = surface == .liveCard ? dashboard : nil
+        let extraUsageCost = context.showOptionalCreditsAndExtraUsage
+            ? CodexExtraUsageCost.resolving(
+                liveCredits: context.liveCredits,
+                attached: context.snapshot?.providerCost)
+            : nil
+        let (visibleRateLanes, rateCandidatesByLane) = self.rateCandidates(
+            snapshot: context.snapshot,
+            monthlyCreditLimit: self.monthlyCreditLimit(surface: surface, context: context, cost: extraUsageCost))
+        let creditsError = allowsLiveAdjuncts ? CodexUIErrorMapper.userFacingMessage(context.rawCreditsError) : nil
+        let creditsProjection: CreditsProjection? = if allowsLiveAdjuncts,
+                                                       context.liveCredits != nil || context.rawCreditsError != nil
+        {
+            CreditsProjection(
+                snapshot: CodexExtraUsageCost.creditsForDisplay(
+                    context.liveCredits, attached: context.snapshot?.providerCost),
+                userFacingError: creditsError)
+        } else {
+            nil
+        }
+
+        let userFacingErrors = UserFacingErrors(
+            usage: CodexUIErrorMapper.userFacingMessage(context.rawUsageError),
+            credits: creditsError,
+            dashboard: allowsLiveAdjuncts ? CodexUIErrorMapper.userFacingMessage(context.rawDashboardError) : nil)
+
+        let hasUsageBreakdown = cardDashboard.map {
+            !OpenAIDashboardDailyBreakdown.removingSkillUsageServices(from: $0.usageBreakdown).isEmpty
+        } ?? false
+
+        return CodexConsumerProjection(
+            visibleRateLanes: visibleRateLanes,
+            supplementalMetrics: cardDashboard?.codeReviewRemainingPercent == nil ? [] : [.codeReview],
+            dashboardVisibility: dashboardVisibility,
+            credits: creditsProjection,
+            userFacingErrors: userFacingErrors,
+            canShowBuyCredits: surface == .liveCard,
+            hasUsageBreakdown: hasUsageBreakdown,
+            hasCreditsHistory: cardDashboard?.dailyBreakdown.isEmpty == false,
+            extraUsageCost: extraUsageCost,
+            monthlyCreditsUsed: context.liveCredits?.codexMonthlyCreditsUsed ?? cardDashboard?.codexMonthlyCreditsUsed,
+            rateCandidatesByLane: rateCandidatesByLane,
+            codeReviewRemainingPercent: dashboard?.codeReviewRemainingPercent,
+            codeReviewLimit: dashboard?.codeReviewLimit,
+            evaluationTime: context.now)
+    }
+
+    func displayedRateLanes(showOptionalCreditsAndExtraUsage: Bool) -> [RateLane] {
+        self.visibleRateLanes.filter { lane in
+            guard lane == .monthly, !showOptionalCreditsAndExtraUsage else { return true }
+            return self.rateWindow(for: lane)?.windowMinutes != nil
+        }
+    }
+
+    func rateWindow(for lane: RateLane) -> RateWindow? {
+        guard let window = self.rateCandidatesByLane[lane]?.window else { return nil }
+        switch lane {
+        case .session:
+            return Self.sessionDisplayWindow(
+                session: window,
+                weekly: self.rateCandidatesByLane[.weekly]?.window,
+                evaluationTime: self.evaluationTime)
+        case .weekly, .monthly:
+            return window
+        }
+    }
+
+    func sourceRateWindow(for lane: RateLane) -> RateWindow? {
+        self.rateCandidatesByLane[lane]?.window
+    }
+
+    static func sourceRateWindow(for lane: RateLane, snapshot: UsageSnapshot?) -> RateWindow? {
+        // Secondary replaces primary when both slots describe the same lane.
+        guard let snapshot else { return nil }
+        if let secondary = snapshot.secondary, self.lane(for: secondary, fallback: .weekly) == lane {
+            return secondary
+        }
+        guard let primary = snapshot.primary, self.lane(for: primary, fallback: .session) == lane else { return nil }
+        return primary
+    }
+
+    func menuBarSelectableRateWindow(for lane: RateLane) -> RateWindow? {
+        guard let window = self.rateWindow(for: lane) else { return nil }
+        guard window.remainingPercent <= 0,
+              let resetAt = window.resetsAt,
+              resetAt <= self.evaluationTime
+        else {
+            return window
+        }
+        return nil
+    }
+
+    /// Rank quota lanes without letting optional credits hide a genuine weekly quota.
+    func automaticMenuBarSelection() -> AutomaticQuotaSelection.Selection? {
+        let quotaLanes = self.displayedRateLanes(showOptionalCreditsAndExtraUsage: false)
+        let candidates = (quotaLanes.isEmpty ? self.visibleRateLanes : quotaLanes).compactMap { lane in
+            self.menuBarSelectableRateWindow(for: lane).map { window in
+                AutomaticQuotaSelection.Candidate(window: window, paceSlot: self.rateCandidatesByLane[lane]?.paceSlot)
+            }
+        }
+        let eligible = if let weekly = candidates.first(where: {
+            $0.window == self.menuBarSelectableRateWindow(for: .weekly)
+        }), candidates.contains(where: { $0.window.windowMinutes.map { $0 > Self.weeklyWindowMinutes } ?? false }) {
+            [weekly]
+        } else {
+            candidates
+        }
+        return AutomaticQuotaSelection.select(
+            candidates: eligible, provider: .codex, now: self.evaluationTime)
+    }
+
+    func automaticMenuBarWindow() -> RateWindow? {
+        self.automaticMenuBarSelection()?.window
+    }
+
+    static func rateTitle(
+        lane: RateLane,
+        windowMinutes: Int?,
+        sessionLabel: String,
+        weeklyLabel: String) -> String
+    {
+        switch windowMinutes {
+        case self.sessionWindowMinutes:
+            L(sessionLabel)
+        case self.weeklyWindowMinutes:
+            L(weeklyLabel)
+        case self.monthlyWindowMinutes:
+            L("Monthly")
+        default:
+            switch lane {
+            case .session:
+                L(sessionLabel)
+            case .weekly:
+                L(weeklyLabel)
+            case .monthly:
+                L("Monthly credit limit")
+            }
+        }
+    }
+
+    var nextMenuBarStateChangeAt: Date? {
+        self.rateCandidatesByLane.values.compactMap { candidate in
+            let window = candidate.window
+            guard window.remainingPercent <= 0,
+                  let resetAt = window.resetsAt,
+                  resetAt > self.evaluationTime
+            else {
+                return nil
+            }
+            return resetAt
+        }.min()
+    }
+
+    var hasBindingWeeklyCap: Bool {
+        Self.weeklyCapsSession(
+            weekly: self.rateCandidatesByLane[.weekly]?.window,
+            evaluationTime: self.evaluationTime)
+    }
+
+    func remainingPercent(for metric: SupplementalMetric) -> Double? {
+        switch metric {
+        case .codeReview:
+            self.codeReviewRemainingPercent
+        }
+    }
+
+    func limitWindow(for metric: SupplementalMetric) -> RateWindow? {
+        switch metric {
+        case .codeReview:
+            self.codeReviewLimit
+        }
+    }
+
+    private static func dashboardVisibility(surface: Surface, context: Context) -> DashboardVisibility {
+        guard surface != .overrideCard else { return .hidden }
+        guard context.dashboardRequiresLogin == false, context.liveDashboard != nil else { return .hidden }
+        return context.dashboardAttachmentAuthorized ? .attached : .displayOnly
+    }
+
+    private static func monthlyCreditLimit(
+        surface: Surface,
+        context: Context,
+        cost: ProviderCostSnapshot?) -> CodexCreditLimitSnapshot?
+    {
+        switch surface {
+        case .menuBar, .overrideCard:
+            guard context.showOptionalCreditsAndExtraUsage else { return nil }
+            let live = context.liveCredits?.codexCreditLimit
+            guard let cost, cost.currencyCode == CodexExtraUsageCost.currencyCode, cost.limit > 0
+            else { return live }
+            if let live, live.updatedAt >= cost.updatedAt {
+                return live
+            }
+            return CodexCreditLimitSnapshot(
+                used: cost.used,
+                limit: cost.limit,
+                remainingPercent: max(0, 100 - cost.used / cost.limit * 100),
+                resetsAt: cost.resetsAt,
+                updatedAt: cost.updatedAt)
+        case .liveCard, .widget:
+            return nil
+        }
+    }
+
+    private static func rateCandidates(
+        snapshot: UsageSnapshot?,
+        monthlyCreditLimit: CodexCreditLimitSnapshot?) -> ([RateLane], [RateLane: AutomaticQuotaSelection.Candidate])
+    {
+        var lanes: [RateLane] = []
+        var candidates: [RateLane: AutomaticQuotaSelection.Candidate] = [:]
+        if let primary = snapshot?.primary {
+            let lane = self.lane(for: primary, fallback: .session)
+            lanes.append(lane)
+            candidates[lane] = .init(window: primary, paceSlot: .primary)
+        }
+        if let secondary = snapshot?.secondary {
+            let lane = self.lane(for: secondary, fallback: .weekly)
+            if candidates[lane] == nil { lanes.append(lane) }
+            candidates[lane] = .init(window: secondary, paceSlot: .secondary)
+        }
+        if lanes.isEmpty, snapshot?.hasRateLimitWindows != true, let monthlyCreditLimit {
+            let window = RateWindow(
+                usedPercent: monthlyCreditLimit.usedPercent,
+                windowMinutes: nil,
+                resetsAt: monthlyCreditLimit.resetsAt,
+                resetDescription: nil)
+            lanes.append(.monthly)
+            candidates[.monthly] = .init(window: window, paceSlot: nil)
+        }
+        return (lanes, candidates)
+    }
+
+    private static func lane(for window: RateWindow, fallback: RateLane) -> RateLane {
+        switch window.windowMinutes {
+        case self.sessionWindowMinutes: .session
+        case self.weeklyWindowMinutes: .weekly
+        case self.monthlyWindowMinutes: .monthly
+        default: fallback
+        }
+    }
+
+    /// When Codex's weekly lane is exhausted, it is the binding cap: session quota cannot be used until
+    /// the weekly window resets, even if the API still reports room in the 5-hour bucket.
+    private static func weeklyCapsSession(weekly: RateWindow?, evaluationTime: Date) -> Bool {
+        guard let weekly else { return false }
+        guard weekly.remainingPercent <= 0 else { return false }
+        return weekly.resetsAt.map { $0 > evaluationTime } ?? true
+    }
+
+    private static func sessionDisplayWindow(
+        session: RateWindow,
+        weekly: RateWindow?,
+        evaluationTime: Date) -> RateWindow
+    {
+        guard self.weeklyCapsSession(weekly: weekly, evaluationTime: evaluationTime) else {
+            return session
+        }
+        let reset = self.bindingReset(
+            session: session,
+            weekly: weekly,
+            evaluationTime: evaluationTime)
+        return RateWindow(
+            usedPercent: max(session.usedPercent, 100),
+            windowMinutes: session.windowMinutes,
+            resetsAt: reset.date,
+            resetDescription: reset.description,
+            nextRegenPercent: session.nextRegenPercent,
+            isSyntheticPlaceholder: session.isSyntheticPlaceholder)
+    }
+
+    private static func bindingReset(
+        session: RateWindow,
+        weekly: RateWindow?,
+        evaluationTime: Date) -> (date: Date?, description: String?)
+    {
+        guard let weekly else { return (nil, nil) }
+        let sessionIsExhausted = session.remainingPercent <= 0 &&
+            (session.resetsAt.map { $0 > evaluationTime } ?? true)
+        guard sessionIsExhausted else {
+            return (weekly.resetsAt, weekly.resetDescription)
+        }
+        guard let sessionReset = session.resetsAt, let weeklyReset = weekly.resetsAt else {
+            return (nil, nil)
+        }
+        if sessionReset > weeklyReset {
+            return (sessionReset, session.resetDescription)
+        }
+        return (weeklyReset, weekly.resetDescription)
+    }
+
+    var planUtilizationLanes: [PlanUtilizationLane] {
+        RateLane.allCases.compactMap { lane in
+            guard let window = self.rateCandidatesByLane[lane]?.window else { return nil }
+            let role: PlanUtilizationSeriesName = switch lane {
+            case .session: .session
+            case .weekly: .weekly
+            case .monthly: .monthly
+            }
+            return PlanUtilizationLane(role: role, window: window)
+        }
+    }
+
+    var menuBarFallback: MenuBarFallback {
+        guard let remaining = self.credits?.remaining, remaining > 0 else { return .none }
+        return self.rateCandidatesByLane.isEmpty || self.hasExhaustedRateLane ? .creditsBalance : .none
+    }
+
+    var hasExhaustedRateLane: Bool {
+        self.rateCandidatesByLane.values.contains {
+            $0.window.remainingPercent <= 0 && ($0.window.resetsAt.map { $0 > self.evaluationTime } ?? true)
+        }
+    }
+}
+
+extension UsageMenuCardView.Model.Input {
+    var uncappedMonthlyCreditsUsed: Double? {
+        guard self.provider == .codex, self.showOptionalCreditsAndExtraUsage,
+              let used = self.codexProjection?.monthlyCreditsUsed ?? self.credits?.codexMonthlyCreditsUsed,
+              (UsageMenuCardView.Model.resolvedProviderCost(input: self)?.limit ?? 0) <= 0
+        else { return nil }
+        return used
+    }
+}
+
+extension UsageStore {
+    func codexConsumerProjectionIfNeeded(
+        for provider: UsageProvider,
+        surface: CodexConsumerProjection.Surface,
+        snapshotOverride: UsageSnapshot? = nil,
+        errorOverride: String? = nil,
+        creditsOverride: CreditsSnapshot? = nil,
+        optionalUsageOverride: Bool? = nil,
+        now: Date = Date()) -> CodexConsumerProjection?
+    {
+        guard provider == .codex else { return nil }
+        return self.codexConsumerProjection(
+            surface: surface,
+            snapshotOverride: snapshotOverride,
+            errorOverride: errorOverride,
+            creditsOverride: creditsOverride,
+            optionalUsageOverride: optionalUsageOverride,
+            now: now)
+    }
+
+    func codexConsumerProjection(
+        surface: CodexConsumerProjection.Surface,
+        snapshotOverride: UsageSnapshot? = nil,
+        errorOverride: String? = nil,
+        creditsOverride: CreditsSnapshot? = nil,
+        optionalUsageOverride: Bool? = nil,
+        now: Date = Date()) -> CodexConsumerProjection
+    {
+        let snapshot = surface == .overrideCard ? snapshotOverride : snapshotOverride ?? self.snapshots[.codex]
+        let rawUsageError = surface == .overrideCard ? errorOverride : errorOverride ?? self.errors[.codex]
+        let liveCredits = surface == .overrideCard ? creditsOverride : self.credits
+        let rawCreditsError = surface == .overrideCard ? nil : self.lastCreditsError
+        let context = CodexConsumerProjection.Context(
+            snapshot: snapshot,
+            rawUsageError: rawUsageError,
+            liveCredits: liveCredits,
+            rawCreditsError: rawCreditsError,
+            liveDashboard: self.openAIDashboard,
+            rawDashboardError: self.lastOpenAIDashboardError,
+            dashboardAttachmentAuthorized: self.openAIDashboardAttachmentAuthorized,
+            dashboardRequiresLogin: self.openAIDashboardRequiresLogin,
+            now: now,
+            showOptionalCreditsAndExtraUsage:
+            optionalUsageOverride ?? self.settings.showOptionalCreditsAndExtraUsage)
+        return CodexConsumerProjection.make(surface: surface, context: context)
+    }
+
+    func codexMenuBarCreditsRemaining(snapshotOverride: UsageSnapshot? = nil, now: Date = Date()) -> Double? {
+        let projection = self.codexConsumerProjection(
+            surface: .menuBar,
+            snapshotOverride: snapshotOverride,
+            now: now)
+        guard projection.menuBarFallback == .creditsBalance else { return nil }
+        return projection.credits?.remaining
+    }
+
+    func codexMenuBarMetricWindow(snapshot: UsageSnapshot, now: Date = Date()) -> RateWindow? {
+        let projection = self.codexConsumerProjection(
+            surface: .menuBar,
+            snapshotOverride: snapshot,
+            now: now)
+        let windows = projection.displayedRateLanes(
+            showOptionalCreditsAndExtraUsage: self.settings.showOptionalCreditsAndExtraUsage).compactMap {
+            projection.menuBarSelectableRateWindow(for: $0)
+        }
+        let first = windows.first
+        let second = windows.dropFirst().first
+
+        switch self.settings.menuBarMetricPreference(for: .codex, snapshot: snapshot) {
+        case .secondary, .tertiary:
+            return second ?? first
+        case .extraUsage:
+            return projection.extraUsageCost?.spendLimitWindow ?? first
+        case .average:
+            guard self.settings.menuBarMetricSupportsAverage(for: .codex),
+                  let primary = first,
+                  let secondary = second
+            else {
+                return first
+            }
+            let usedPercent = (primary.usedPercent + secondary.usedPercent) / 2
+            return RateWindow(
+                usedPercent: usedPercent, windowMinutes: nil, resetsAt: nil, resetDescription: nil)
+        case .primaryAndSecondary:
+            return windows.prefix(2).max(by: { $0.usedPercent < $1.usedPercent })
+        case .automatic:
+            return projection.automaticMenuBarWindow()
+        case .primary, .monthlyPlan:
+            return first
+        }
+    }
+}

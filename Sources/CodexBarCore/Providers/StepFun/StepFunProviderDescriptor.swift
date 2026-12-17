@@ -1,0 +1,264 @@
+import Foundation
+
+public enum StepFunProviderDescriptor {
+    public static let descriptor: ProviderDescriptor = Self.makeDescriptor()
+    private static let credentials = ProviderCredentialAdapter(
+        tokenResolver: { kind, environment, _ in
+            guard kind == .primary, let token = StepFunSettingsReader.token(environment: environment) else {
+                return nil
+            }
+            return ProviderTokenResolution(token: token, source: .environment)
+        },
+        tokenAccountSupport: TokenAccountSupport(
+            title: "Session tokens",
+            subtitle: "Store multiple StepFun Oasis-Token values.",
+            placeholder: "Oasis-Token=…",
+            injection: .cookieHeader,
+            requiresManualCookieSource: true,
+            cookieName: nil),
+        authDetector: { environment, _ in
+            StepFunSettingsReader.token(environment: environment) == nil ? [] : ["api"]
+        },
+        manualTokenField: \ProviderConfig.region)
+
+    public static func settings(_ context: ProviderCredentialSettingsContext) -> StepFunProviderSettings {
+        let config = context.config
+        let username = config?.sanitizedAPIKey
+        // Older CLI set-cookie wrote the manual token to cookieHeader. With a username this field is a password.
+        let legacyToken = username == nil && config?.cookieSource == .manual ? config?.sanitizedCookieHeader : nil
+        let token = config?.sanitizedRegion ?? legacyToken
+        let cookies = ProviderCookieSettingsResolver.resolve(
+            provider: .stepfun,
+            configuredSource: config?.cookieSource ?? (token == nil ? .auto : .manual),
+            configuredHeader: token,
+            selectedAccount: context.account)
+        return StepFunProviderSettings(
+            cookieSource: cookies.cookieSource,
+            manualToken: cookies.manualCookieHeader ?? "",
+            username: username ?? "",
+            password: username == nil ? "" : config?.sanitizedCookieHeader ?? "")
+    }
+
+    /// Credit plans populate only the primary lane, including balances without a reset timestamp.
+    public static func rateWindowLabels(
+        metadata: ProviderMetadata,
+        snapshot: UsageSnapshot) -> ProviderRateWindowLabels
+    {
+        let isCreditPlan = snapshot.primary != nil && snapshot.secondary == nil
+        return ProviderRateWindowLabels(
+            primary: isCreditPlan ? "Credit" : metadata.sessionLabel,
+            secondary: metadata.weeklyLabel,
+            tertiary: metadata.opusLabel ?? "Sonnet",
+            showsTertiary: metadata.supportsOpus)
+    }
+
+    static func makeDescriptor() -> ProviderDescriptor {
+        ProviderDescriptor(
+            id: .stepfun,
+            settingsSection: .init(
+                StepFunProviderSettingsKey.self,
+                cookieSettings: { settings in
+                    CookieProviderSettings(
+                        cookieSource: settings.cookieSource,
+                        manualCookieHeader: settings.manualToken)
+                },
+                credentialSettings: self.settings),
+            credentials: self.credentials,
+            metadata: ProviderMetadata(
+                id: .stepfun,
+                displayName: "StepFun",
+                sessionLabel: "5h Window",
+                weeklyLabel: "Weekly Window",
+                opusLabel: nil,
+                supportsOpus: false,
+                supportsCredits: false,
+                creditsHint: "",
+                toggleTitle: "Show StepFun usage",
+                cliName: "stepfun",
+                defaultEnabled: false,
+                widgetSelectable: false,
+                debugLogUnavailableMessage: "StepFun debug log not yet implemented",
+                dashboardURL: "https://platform.stepfun.com/plan-usage",
+                statusPageURL: nil),
+            branding: ProviderBranding(
+                iconStyle: .init(provider: .stepfun),
+                iconResourceName: "ProviderIcon-stepfun",
+                color: ProviderColor(red: 0.13, green: 0.59, blue: 0.95),
+                confettiPalette: [
+                    ProviderColor(hex: 0x000000),
+                    ProviderColor(hex: 0xFFFFFF),
+                    ProviderColor(hex: 0x858585),
+                ],
+                widgetColor: ProviderColor(red: 255 / 255, green: 140 / 255, blue: 0 / 255)),
+            tokenCost: ProviderTokenCostConfig(
+                supportsTokenCost: false,
+                noDataMessage: { "StepFun per-day cost history is not available via API." }),
+            pace: .calendarMonthResetWindow,
+            presentation: ProviderUsagePresentation(
+                rateWindowLabeler: { metadata, snapshot, _ in
+                    Self.rateWindowLabels(metadata: metadata, snapshot: snapshot)
+                },
+                primaryBindingQuotaLanes: [.secondary]),
+            fetchPlan: ProviderFetchPlan(
+                sourceModes: [.auto, .web],
+                pipeline: ProviderFetchPipeline(resolveStrategies: { _ in [StepFunWebFetchStrategy()] })),
+            cli: ProviderCLIConfig(
+                name: "stepfun",
+                aliases: ["step-fun", "sf"],
+                versionDetector: nil))
+    }
+}
+
+struct StepFunWebFetchStrategy: ProviderFetchStrategy {
+    let id: String = "stepfun.web"
+    let kind: ProviderFetchKind = .web
+
+    func isAvailable(_ context: ProviderFetchContext) async -> Bool {
+        context.settings?.stepfun?.cookieSource != .off
+    }
+
+    func fetch(_ context: ProviderFetchContext) async throws -> ProviderFetchResult {
+        let usage: StepFunUsageSnapshot
+        do {
+            let resolved = try await Self.resolveToken(context)
+            usage = try await StepFunUsageFetcher.fetchUsage(token: resolved.token)
+        } catch let StepFunUsageError.apiError(message) where Self.isAuthenticationFailure(message) {
+            usage = try await Self.recover(context, message: message)
+        }
+        return self.makeResult(usage: usage.toUsageSnapshot(), sourceLabel: "web")
+    }
+
+    private enum TokenSource {
+        case manual
+        case cached
+        case login
+        case environmentToken
+    }
+
+    private typealias ResolvedToken = (token: String, source: TokenSource)
+
+    private static func resolveToken(_ context: ProviderFetchContext) async throws -> ResolvedToken {
+        if let settings = context.settings?.stepfun, settings.cookieSource == .manual {
+            guard !settings.manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw StepFunUsageError.missingToken
+            }
+            return (StepFunTokenNormalizer.normalize(settings.manualToken), .manual)
+        }
+        if let cached = CookieHeaderCache.load(provider: .stepfun) {
+            return (StepFunTokenNormalizer.normalize(cached.cookieHeader), .cached)
+        }
+        guard let configured = try await self.configuredToken(context) else {
+            throw StepFunUsageError.missingCredentials
+        }
+        return configured
+    }
+
+    /// Saved credentials take precedence over the environment. A final login skips rejected tokens.
+    private static func configuredToken(
+        _ context: ProviderFetchContext,
+        loginOnly: Bool = false) async throws -> ResolvedToken?
+    {
+        let username: String
+        let password: String
+        if let settings = context.settings?.stepfun, !settings.username.isEmpty, !settings.password.isEmpty {
+            username = settings.username
+            password = settings.password
+        } else if !loginOnly, let token = StepFunSettingsReader.token(environment: context.env) {
+            return (token, .environmentToken)
+        } else if let user = StepFunSettingsReader.username(environment: context.env),
+                  let secret = StepFunSettingsReader.password(environment: context.env)
+        {
+            username = user
+            password = secret
+        } else {
+            return nil
+        }
+
+        if loginOnly { CookieHeaderCache.clear(provider: .stepfun) }
+        let token = try await StepFunUsageFetcher.login(username: username, password: password)
+        CookieHeaderCache.store(provider: .stepfun, cookieHeader: token, sourceLabel: "login")
+        return (token, .login)
+    }
+
+    private static func recover(_ context: ProviderFetchContext, message: String) async throws -> StepFunUsageSnapshot {
+        let resolved = try await self.resolveToken(context)
+        let refreshed = try? await StepFunUsageFetcher.refreshToken(token: resolved.token)
+        let retry: ResolvedToken?
+        if let refreshed {
+            await self.persistRecoveredToken(refreshed, source: resolved.source, context: context)
+            retry = (refreshed, resolved.source)
+        } else if resolved.source == .cached {
+            CookieHeaderCache.clear(provider: .stepfun)
+            retry = try await self.configuredToken(context)
+        } else {
+            retry = nil
+        }
+
+        if let retry {
+            do {
+                let usage = try await StepFunUsageFetcher.fetchUsage(token: retry.token)
+                if refreshed == nil {
+                    await self.persistRecoveredToken(retry.token, source: retry.source, context: context)
+                }
+                return usage
+            } catch let StepFunUsageError.apiError(reason) where self.isAuthenticationFailure(reason) {
+                // Only a rejected credential can fall through to a fresh login.
+            }
+        }
+
+        if resolved.source != .manual, let login = try await self.configuredToken(context, loginOnly: true) {
+            return try await StepFunUsageFetcher.fetchUsage(token: login.token)
+        }
+        let suffix = switch resolved.source {
+        case .manual:
+            "Refresh the Oasis-Token, or switch StepFun to auto auth with username/password."
+        case .environmentToken:
+            "Refresh STEPFUN_TOKEN, or configure STEPFUN_USERNAME and STEPFUN_PASSWORD."
+        case .cached, .login:
+            "Refresh the StepFun credentials and try again."
+        }
+        throw StepFunUsageError.apiError("\(message). \(suffix)")
+    }
+
+    private static func persistRecoveredToken(
+        _ token: String,
+        source: TokenSource,
+        context: ProviderFetchContext) async
+    {
+        switch source {
+        case .cached, .login:
+            CookieHeaderCache.store(provider: .stepfun, cookieHeader: token, sourceLabel: "refresh")
+        case .manual, .environmentToken:
+            if let accountID = context.selectedTokenAccountID, let updater = context.tokenAccountTokenUpdater {
+                await updater(.stepfun, accountID, token)
+            } else if source == .manual {
+                await context.providerManualTokenUpdater?(.stepfun, token)
+            }
+        }
+    }
+
+    private static func isAuthenticationFailure(_ message: String) -> Bool {
+        let lower = message.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("401") ||
+            lower.contains("403") ||
+            lower.contains("unauthorized") ||
+            lower.contains("unauthenticated") ||
+            lower.contains("invalid credentials") ||
+            lower.contains("invalid token") ||
+            lower.contains("token expired") ||
+            lower.contains("expired token")
+    }
+}
+
+// MARK: - Token Normalizer
+
+public enum StepFunTokenNormalizer {
+    /// Normalize a StepFun token value — extracts the Oasis-Token from a cookie header
+    /// or returns the raw token value if it's not a cookie header.
+    public static func normalize(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.components(separatedBy: "Oasis-Token=")
+        guard parts.count > 1 else { return trimmed }
+        return parts[1].components(separatedBy: ";")[0].trimmingCharacters(in: .whitespaces)
+    }
+}

@@ -1,0 +1,49 @@
+import Foundation
+
+public enum MistralUsageError: LocalizedError, Sendable {
+    case missingCookie
+    case invalidCredentials
+    case httpStatus(Int)
+    case apiError(String)
+    case parseFailed(String)
+
+    var allowsPartialBilling: Bool {
+        switch self {
+        case .httpStatus(404), .httpStatus(410), .parseFailed:
+            true
+        case let .httpStatus(status):
+            (500...599).contains(status)
+        default:
+            false
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingCookie:
+            "No Mistral session cookies found in browsers."
+        case .invalidCredentials:
+            UsageFormatter.localized("Mistral session expired or invalid.")
+        case let .httpStatus(status):
+            "Mistral API error: HTTP \(status)"
+        case let .apiError(detail):
+            "Mistral API error: \(detail)"
+        case let .parseFailed(detail):
+            "Failed to parse Mistral billing response: \(detail)"
+        }
+    }
+}
+
+enum MistralSettingsError: LocalizedError {
+    case missingCookie
+    case invalidCookie
+
+    var errorDescription: String? {
+        switch self {
+        case .missingCookie:
+            "No Mistral session cookies found in browsers."
+        case .invalidCookie:
+            "Mistral cookie header is invalid or missing ory_session cookie."
+        }
+    }
+}

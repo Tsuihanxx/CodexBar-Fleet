@@ -1,0 +1,1268 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
+public struct KiroUsageSnapshot: Sendable {
+    public let planName: String
+    public let displayPlanName: String
+    public let accountEmail: String?
+    public let authMethod: String?
+    public private(set) var creditsUsed: Double
+    public private(set) var creditsTotal: Double
+    public private(set) var creditsPercent: Double
+    /// False when the CLI reports a plan but withholds its credit metrics.
+    public private(set) var hasUsageMetrics: Bool
+    public let bonusCreditsUsed: Double?
+    public let bonusCreditsTotal: Double?
+    public let bonusExpiryDays: Int?
+    public private(set) var overagesStatus: String?
+    public private(set) var overageCreditsUsed: Double?
+    public private(set) var estimatedOverageCostUSD: Double?
+    public let manageURL: String?
+    public let contextUsage: KiroContextUsageSnapshot?
+    /// Plan and overage ceilings from `GetUsageLimits`, which the CLI report cannot express.
+    public private(set) var usageLimits: KiroUsageLimits?
+    public private(set) var resetsAt: Date?
+    public let updatedAt: Date
+
+    public init(
+        planName: String,
+        displayPlanName: String? = nil,
+        accountEmail: String? = nil,
+        authMethod: String? = nil,
+        creditsUsed: Double,
+        creditsTotal: Double,
+        creditsPercent: Double,
+        hasUsageMetrics: Bool = true,
+        bonusCreditsUsed: Double?,
+        bonusCreditsTotal: Double?,
+        bonusExpiryDays: Int?,
+        overagesStatus: String? = nil,
+        overageCreditsUsed: Double? = nil,
+        estimatedOverageCostUSD: Double? = nil,
+        manageURL: String? = nil,
+        contextUsage: KiroContextUsageSnapshot? = nil,
+        usageLimits: KiroUsageLimits? = nil,
+        resetsAt: Date?,
+        updatedAt: Date)
+    {
+        self.planName = planName
+        self.displayPlanName = displayPlanName ?? KiroStatusProbe.displayPlanName(planName)
+        self.accountEmail = accountEmail
+        self.authMethod = authMethod
+        self.creditsUsed = creditsUsed
+        self.creditsTotal = creditsTotal
+        self.creditsPercent = creditsPercent
+        self.hasUsageMetrics = hasUsageMetrics
+        self.bonusCreditsUsed = bonusCreditsUsed
+        self.bonusCreditsTotal = bonusCreditsTotal
+        self.bonusExpiryDays = bonusExpiryDays
+        self.overagesStatus = overagesStatus
+        self.overageCreditsUsed = overageCreditsUsed
+        self.estimatedOverageCostUSD = estimatedOverageCostUSD
+        self.manageURL = manageURL
+        self.contextUsage = contextUsage
+        self.usageLimits = usageLimits
+        self.resetsAt = resetsAt
+        self.updatedAt = updatedAt
+    }
+
+    /// Returns a copy carrying the API's plan/overage ceilings.
+    func withUsageLimits(_ usageLimits: KiroUsageLimits?) -> Self {
+        guard let usageLimits else { return self }
+        var snapshot = self
+        snapshot.usageLimits = usageLimits
+        snapshot.resetsAt = usageLimits.resetsAt
+        if usageLimits.hasPlanMetrics {
+            snapshot.creditsUsed = usageLimits.planUsed
+            snapshot.creditsTotal = usageLimits.planLimit
+            snapshot.creditsPercent = (usageLimits.planUsed / usageLimits.planLimit) * 100
+            snapshot.hasUsageMetrics = true
+        }
+        if let enabled = usageLimits.overageEnabled {
+            snapshot.overagesStatus = enabled ? self.overagesStatus ?? "Enabled" : "Disabled"
+        }
+        snapshot.overageCreditsUsed = usageLimits.overageUsed
+        snapshot.estimatedOverageCostUSD = usageLimits.overageCharges
+            ?? (usageLimits.currencyCode.uppercased() == "USD" ? self.estimatedOverageCostUSD : nil)
+        return snapshot
+    }
+
+    private func bonusPresentation() -> (window: RateWindow?, rows: [ProviderDetailSection.Row]) {
+        let grants = self.usageLimits?.bonuses ?? []
+        guard !grants.isEmpty else {
+            guard let used = self.bonusCreditsUsed, let total = self.bonusCreditsTotal else { return (nil, []) }
+            let expiry = self.bonusExpiryDays.flatMap {
+                Calendar.current.date(byAdding: .day, value: $0, to: self.updatedAt)
+            }
+            let expiryDescription = self.bonusExpiryDays.map { "expires in \($0)d" }
+            let window = total > 0 ? RateWindow(
+                usedPercent: (used / total) * 100,
+                windowMinutes: nil,
+                resetsAt: expiry,
+                resetDescription: expiryDescription) : nil
+            return (window, [.makeRow(
+                label: "Bonus credits left",
+                value: UsageFormatter.kiroCreditNumber(max(0, total - used)),
+                secondaryValue: [
+                    "of \(UsageFormatter.kiroCreditNumber(total))",
+                    expiryDescription,
+                ].compactMap(\.self).joined(separator: " · "))])
+        }
+        let activeIndex = grants.firstIndex { $0.expiresAt.map { $0 > self.updatedAt } ?? true }
+        let window = activeIndex.map { index in
+            let grant = grants[index]
+            return RateWindow(
+                usedPercent: min(100, (grant.used / grant.total) * 100),
+                windowMinutes: nil,
+                resetsAt: grant.expiresAt,
+                resetDescription: nil)
+        }
+        let rows: [ProviderDetailSection.Row] = grants.enumerated().map { index, grant in
+            let remaining = max(0, grant.total - grant.used)
+            var parts = ["of \(UsageFormatter.kiroCreditNumber(grant.total))"]
+            if let expiry = grant.expiresAt {
+                let seconds = expiry.timeIntervalSince(self.updatedAt)
+                parts.append(seconds > 0
+                    ? "Expires \(UsageFormatter.resetCountdownDescription(from: expiry, now: self.updatedAt))"
+                    : "Expired")
+                if seconds >= 1 {
+                    let daily = remaining / (seconds / 86400)
+                    if daily.isFinite {
+                        parts.append("≈ \(UsageFormatter.kiroCreditNumber(daily)) credits/day")
+                    }
+                }
+            }
+            return .makeRow(
+                id: index == activeIndex ? "kiro-bonus-selected" : "kiro-bonus-\(index)",
+                label: grant.source,
+                value: UsageFormatter.kiroCreditNumber(remaining),
+                secondaryValue: parts.joined(separator: " · "))
+        }
+        return (window, rows)
+    }
+
+    public func toUsageSnapshot() -> UsageSnapshot {
+        let primary: RateWindow? = self.hasUsageMetrics
+            ? RateWindow(
+                usedPercent: self.creditsPercent,
+                windowMinutes: self.resetsAt == nil ? nil : ProviderPaceCapability.monthlyWindowSentinelMinutes,
+                resetsAt: self.resetsAt,
+                resetDescription: nil)
+            : nil
+
+        let bonus = self.bonusPresentation()
+
+        let identity = ProviderIdentitySnapshot(
+            providerID: .kiro,
+            accountEmail: self.accountEmail,
+            accountOrganization: nil,
+            loginMethod: self.authMethod)
+
+        var detailRows: [ProviderDetailSection.Row] = [
+            .makeRow(label: "Plan", value: self.displayPlanName),
+        ]
+        if self.hasUsageMetrics {
+            detailRows.append(contentsOf: [
+                .makeRow(label: "Credits left", value: UsageFormatter.kiroCreditNumber(self.creditsRemaining)),
+                .makeRow(label: "Credits used", value: UsageFormatter.kiroCreditNumber(self.creditsUsed)),
+                .makeRow(label: "Credits total", value: UsageFormatter.kiroCreditNumber(self.creditsTotal)),
+            ])
+        }
+        detailRows.append(contentsOf: bonus.rows)
+        if let overagesStatus = self.overagesStatus {
+            detailRows.append(.makeRow(label: "Overages", value: overagesStatus))
+        }
+        // The API states whether overage is enabled. The CLI omits the whole overage section for
+        // organization accounts, so its status line is only consulted when the API is unavailable.
+        let overageCap = self.usageLimits?.overageCap
+        let overagesEnabled: Bool = if let enabled = self.usageLimits?.overageEnabled {
+            enabled && overageCap != nil
+        } else {
+            self.overagesStatus?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .hasPrefix("enabled") == true
+        }
+        if overagesEnabled, let overageCreditsUsed = self.overageCreditsUsed {
+            detailRows.append(.makeRow(
+                label: "Overage usage",
+                value: "\(UsageFormatter.kiroCreditNumber(overageCreditsUsed)) credits",
+                secondaryValue: overageCap.map { "of \(UsageFormatter.kiroCreditNumber($0))" }))
+            if let overageCap {
+                detailRows.append(.makeRow(
+                    label: "Overage credits left",
+                    value: UsageFormatter.kiroCreditNumber(max(0, overageCap - overageCreditsUsed))))
+            }
+        }
+        if overagesEnabled, let estimatedOverageCostUSD = self.estimatedOverageCostUSD {
+            let currencyCode = self.usageLimits?.currencyCode ?? "USD"
+            detailRows.append(.makeRow(
+                label: "Overage cost",
+                value: UsageFormatter.currencyString(estimatedOverageCostUSD, currencyCode: currencyCode),
+                secondaryValue: self.usageLimits?.overageChargeLimit
+                    .map { "of \(UsageFormatter.currencyString($0, currencyCode: currencyCode))" }))
+        }
+        if let contextUsage = self.contextUsage {
+            let contextParts: [(String, Double?)] = [
+                ("Context used", contextUsage.totalPercentUsed),
+                ("Context files", contextUsage.contextFilesPercent),
+                ("Tools", contextUsage.toolsPercent),
+                ("Kiro responses", contextUsage.kiroResponsesPercent),
+                ("Prompts", contextUsage.promptsPercent),
+            ]
+            detailRows.append(contentsOf: contextParts.compactMap { label, value in
+                value.map { .makeRow(label: label, value: String(format: "%.1f%%", $0)) }
+            })
+        }
+        if let manageURL = self.manageURL {
+            detailRows.append(.makeRow(label: "Manage", value: manageURL))
+        }
+
+        // Overage is spendable headroom above the plan with its own ceiling, so it is a window of
+        // its own rather than part of the plan gauge — `creditsUsed` already excludes it.
+        var extraRateWindows: [NamedRateWindow]?
+        if let limits = self.usageLimits, let overageCap = limits.overageCap, overageCap > 0 {
+            extraRateWindows = [NamedRateWindow(
+                id: "kiro-overage",
+                title: "Overage",
+                window: RateWindow(
+                    usedPercent: min(100, (limits.overageUsed / overageCap) * 100.0),
+                    windowMinutes: nil,
+                    resetsAt: limits.resetsAt,
+                    resetDescription: nil))]
+        }
+
+        let providerCost: ProviderCostSnapshot? = self.usageLimits.flatMap { limits in
+            guard let charges = limits.overageCharges, let chargeLimit = limits.overageChargeLimit
+            else { return nil }
+            return ProviderCostSnapshot(
+                used: charges,
+                limit: chargeLimit,
+                currencyCode: limits.currencyCode,
+                period: "Overage",
+                resetsAt: limits.resetsAt,
+                updatedAt: self.updatedAt)
+        }
+
+        return UsageSnapshot(
+            primary: primary,
+            secondary: bonus.window,
+            extraRateWindows: extraRateWindows,
+            providerCost: providerCost,
+            details: [.makeSection(title: "Usage", rows: detailRows)],
+            updatedAt: self.updatedAt,
+            identity: identity)
+    }
+
+    public var creditsRemaining: Double {
+        max(0, self.creditsTotal - self.creditsUsed)
+    }
+
+    public var bonusCreditsRemaining: Double? {
+        guard let bonusCreditsUsed, let bonusCreditsTotal else { return nil }
+        return max(0, bonusCreditsTotal - bonusCreditsUsed)
+    }
+}
+
+public struct KiroContextUsageSnapshot: Codable, Equatable, Sendable {
+    public let totalPercentUsed: Double
+    public let contextFilesPercent: Double?
+    public let toolsPercent: Double?
+    public let kiroResponsesPercent: Double?
+    public let promptsPercent: Double?
+
+    public init(
+        totalPercentUsed: Double,
+        contextFilesPercent: Double?,
+        toolsPercent: Double?,
+        kiroResponsesPercent: Double?,
+        promptsPercent: Double?)
+    {
+        self.totalPercentUsed = totalPercentUsed
+        self.contextFilesPercent = contextFilesPercent
+        self.toolsPercent = toolsPercent
+        self.kiroResponsesPercent = kiroResponsesPercent
+        self.promptsPercent = promptsPercent
+    }
+}
+
+public enum KiroStatusProbeError: LocalizedError, Sendable {
+    case cliNotFound
+    case notLoggedIn
+    case cliFailed(String)
+    case parseError(String)
+    case timeout
+
+    public var errorDescription: String? {
+        switch self {
+        case .cliNotFound:
+            "kiro-cli not found. Install it from https://kiro.dev"
+        case .notLoggedIn:
+            "Not logged in to Kiro. Run 'kiro-cli login' first."
+        case let .cliFailed(message):
+            message
+        case let .parseError(msg):
+            "Failed to parse Kiro usage: \(msg)"
+        case .timeout:
+            "Kiro CLI timed out."
+        }
+    }
+}
+
+public struct KiroStatusProbe: Sendable {
+    struct PipeProcessRegistry: Sendable {
+        let beginLaunch: @Sendable () -> Bool
+        let endLaunch: @Sendable () -> Void
+        let register: @Sendable (pid_t, String) -> Bool
+        let updateProcessGroup: @Sendable (pid_t, pid_t?) -> Void
+        let unregister: @Sendable (pid_t) -> Void
+
+        static let live = Self(
+            beginLaunch: { TTYCommandRunner.beginActiveProcessLaunchForAppShutdown() },
+            endLaunch: { TTYCommandRunner.endActiveProcessLaunchForAppShutdown() },
+            register: { pid, binary in
+                TTYCommandRunner.registerActiveProcessForAppShutdown(pid: pid, binary: binary)
+            },
+            updateProcessGroup: { pid, processGroup in
+                TTYCommandRunner.updateActiveProcessGroupForAppShutdown(pid: pid, processGroup: processGroup)
+            },
+            unregister: { pid in
+                TTYCommandRunner.unregisterActiveProcessForAppShutdown(pid: pid)
+            })
+    }
+
+    private let cliBinaryResolver: @Sendable () -> String?
+    private let accountProbeTimeout: TimeInterval
+    private let usageProbeTimeout: TimeInterval
+    private let contextProbeTimeout: TimeInterval
+    private let pipeTimeoutCap: TimeInterval
+    private let pipeProcessRegistry: PipeProcessRegistry
+    private let usageLimitsFetcher: @Sendable () async throws -> KiroUsageLimits
+
+    public init() {
+        self.init(
+            cliBinaryResolver: { TTYCommandRunner.which("kiro-cli") },
+            usageLimitsFetcher: { try await KiroUsageLimitsAPI.fetch() })
+    }
+
+    init(
+        cliBinaryResolver: @escaping @Sendable () -> String?,
+        accountProbeTimeout: TimeInterval = 3.0,
+        usageProbeTimeout: TimeInterval = 20.0,
+        contextProbeTimeout: TimeInterval = 8.0,
+        pipeTimeoutCap: TimeInterval = 5.0,
+        pipeProcessRegistry: PipeProcessRegistry = .live,
+        usageLimitsFetcher: @escaping @Sendable () async throws -> KiroUsageLimits = {
+            throw KiroUsageLimitsError.credentialsUnavailable("not configured in tests")
+        })
+    {
+        self.cliBinaryResolver = cliBinaryResolver
+        self.accountProbeTimeout = accountProbeTimeout
+        self.usageProbeTimeout = usageProbeTimeout
+        self.contextProbeTimeout = contextProbeTimeout
+        self.pipeTimeoutCap = pipeTimeoutCap
+        self.pipeProcessRegistry = pipeProcessRegistry
+        self.usageLimitsFetcher = usageLimitsFetcher
+    }
+
+    private static let logger = CodexBarLog.logger(LogCategories.provider(.kiro))
+
+    public static func detectVersion() -> String? {
+        guard let path = TTYCommandRunner.which("kiro-cli"),
+              let output = ProviderVersionDetector.run(
+                  path: path,
+                  args: ["--version"],
+                  mergeStandardError: true)
+        else {
+            self.logger.debug("kiro-cli version detection failed")
+            return nil
+        }
+        // Output is like "kiro-cli 1.23.1"
+        if output.hasPrefix("kiro-cli ") {
+            return String(output.dropFirst("kiro-cli ".count))
+        }
+        return output
+    }
+
+    public func fetch() async throws -> KiroUsageSnapshot {
+        let accountStatus = await self.fetchAccountStatus()
+        try Task.checkCancellation()
+        let account = accountStatus.account
+        var limits: KiroUsageLimits?
+        if accountStatus != .notLoggedIn { limits = try await self.fetchUsageLimits() }
+        if let snapshot = Self.usageLimitsSnapshot(limits, account: account) { return snapshot }
+
+        let snapshot: KiroUsageSnapshot
+        do {
+            let output = try await self.runUsageCommand()
+            var contextUsage: KiroContextUsageSnapshot?
+            do {
+                contextUsage = try await self.fetchContextUsage()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                Self.logger.debug("Kiro context usage probe failed: \(error.localizedDescription)")
+            }
+            snapshot = try self.parse(
+                output: output,
+                accountEmail: account?.email,
+                authMethod: account?.authMethod,
+                contextUsage: contextUsage)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            if accountStatus == .notLoggedIn { throw KiroStatusProbeError.notLoggedIn }
+            if case KiroStatusProbeError.notLoggedIn = error { throw error }
+            // A CLI invocation may have refreshed its token after the first API attempt.
+            if limits == nil { limits = try await self.fetchUsageLimits() }
+            guard let recovered = Self.usageLimitsSnapshot(limits, account: account) else { throw error }
+            return recovered
+        }
+        if limits == nil { limits = try await self.fetchUsageLimits() }
+        return snapshot.withUsageLimits(limits)
+    }
+
+    /// Best effort: the CLI owns its private token store and refresh; cancellation remains fatal.
+    private func fetchUsageLimits() async throws -> KiroUsageLimits? {
+        do {
+            return try await self.usageLimitsFetcher()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
+            Self.logger.debug("Kiro usage API unavailable: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    struct KiroAccountInfo: Equatable {
+        let authMethod: String?
+        let email: String?
+    }
+
+    struct KiroCLIResult: Sendable {
+        let stdout: String
+        let stderr: String
+        let terminationStatus: Int32
+        let stoppedAfterOutput: Bool
+
+        var output: String {
+            let stdout = self.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stderr = self.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [stdout, stderr]
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+        }
+    }
+
+    private enum KiroCommandKind: String, Sendable {
+        case whoAmI = "whoami"
+        case usage
+        case context
+    }
+
+    private enum KiroTransportOutcome: Sendable {
+        case result(KiroCLIResult)
+        case failure(KiroStatusProbeError)
+        case cancelled
+    }
+
+    private enum KiroTransportEvent: Sendable {
+        case pipe(KiroTransportOutcome)
+        case pty(KiroTransportOutcome)
+        case fallbackReady
+    }
+
+    private final class KiroPipeActivityState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastActivity: ContinuousClock.Instant?
+
+        var lastActivityAt: ContinuousClock.Instant? {
+            self.lock.withLock { self.lastActivity }
+        }
+
+        func markActivity() {
+            self.lock.withLock { self.lastActivity = .now }
+        }
+    }
+
+    private enum KiroAccountProbeStatus: Equatable {
+        case account(KiroAccountInfo)
+        case notLoggedIn
+        case unavailable
+
+        var account: KiroAccountInfo? {
+            guard case let .account(info) = self else { return nil }
+            return info
+        }
+    }
+
+    private func fetchAccountStatus() async -> KiroAccountProbeStatus {
+        do {
+            return try await .account(self.ensureLoggedIn())
+        } catch KiroStatusProbeError.notLoggedIn {
+            return .notLoggedIn
+        } catch {
+            Self.logger.debug("Kiro account probe failed: \(error.localizedDescription)")
+            return .unavailable
+        }
+    }
+
+    private func ensureLoggedIn() async throws -> KiroAccountInfo {
+        let result = try await self.runCommand(
+            arguments: ["whoami"],
+            timeout: self.accountProbeTimeout,
+            idleTimeout: 1.5,
+            kind: .whoAmI)
+        if result.stoppedAfterOutput {
+            if Self.isLoginRequired(result.output) {
+                throw KiroStatusProbeError.notLoggedIn
+            }
+            throw KiroStatusProbeError.timeout
+        }
+        return try self.validateWhoAmIOutput(
+            stdout: result.stdout,
+            stderr: result.stderr,
+            terminationStatus: result.terminationStatus)
+    }
+
+    func validateWhoAmIOutput(stdout: String, stderr: String, terminationStatus: Int32) throws -> KiroAccountInfo {
+        let combined = KiroCLIResult(
+            stdout: stdout,
+            stderr: stderr,
+            terminationStatus: terminationStatus,
+            stoppedAfterOutput: false).output
+
+        if Self.isLoginRequired(combined) {
+            throw KiroStatusProbeError.notLoggedIn
+        }
+
+        if terminationStatus != 0 {
+            let message = combined.isEmpty
+                ? "Kiro CLI failed with status \(terminationStatus)."
+                : combined
+            throw KiroStatusProbeError.cliFailed(message)
+        }
+
+        if combined.isEmpty {
+            throw KiroStatusProbeError.cliFailed("Kiro CLI whoami returned no output.")
+        }
+
+        return self.parseWhoAmIOutput(combined)
+    }
+
+    private static func isLoginRequired(_ output: String) -> Bool {
+        self.isLoginRequired(lowered: self.stripANSI(output).lowercased())
+    }
+
+    private static func isLoginRequired(lowered: String) -> Bool {
+        lowered.contains("not logged in")
+            || lowered.contains("login required")
+            || lowered.contains("failed to initialize auth portal")
+            || lowered.contains("kiro-cli login")
+            || lowered.contains("oauth error")
+    }
+
+    func parseWhoAmIOutput(_ output: String) -> KiroAccountInfo {
+        let stripped = Self.stripANSI(output)
+        var authMethod: String?
+        var email: String?
+        for rawLine in stripped.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.localizedCaseInsensitiveContains("logged in with") {
+                authMethod = line.replacingOccurrences(
+                    of: #"(?i)^\s*logged in with\s+"#,
+                    with: "",
+                    options: [.regularExpression])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if line.localizedCaseInsensitiveContains("email:") {
+                email = line.replacingOccurrences(
+                    of: #"(?i)^\s*email:\s*"#,
+                    with: "",
+                    options: [.regularExpression])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if email == nil,
+                      !line.contains(" "),
+                      line.contains("@")
+            {
+                email = line
+            }
+        }
+        return KiroAccountInfo(
+            authMethod: authMethod?.nilIfEmpty,
+            email: email?.nilIfEmpty)
+    }
+
+    private func runUsageCommand() async throws -> String {
+        let result = try await self.runChatCommand(.usage, timeout: self.usageProbeTimeout, idleTimeout: 4.0)
+        let output = result.output
+        if Self.isLoginRequired(output) {
+            throw KiroStatusProbeError.notLoggedIn
+        }
+
+        try Self.validateCommandCompletion(
+            result,
+            command: "usage",
+            allowIdleOutput: (try? self.parse(output: output)) != nil)
+        return output
+    }
+
+    private func fetchContextUsage() async throws -> KiroContextUsageSnapshot? {
+        let result = try await self.runChatCommand(.context, timeout: self.contextProbeTimeout, idleTimeout: 3.0)
+        let contextUsage = self.parseContextUsage(output: result.output)
+        try Self.validateCommandCompletion(
+            result,
+            command: "context",
+            allowIdleOutput: contextUsage != nil)
+        return contextUsage
+    }
+
+    private func runChatCommand(
+        _ kind: KiroCommandKind,
+        timeout: TimeInterval,
+        idleTimeout: TimeInterval) async throws -> KiroCLIResult
+    {
+        let arguments = ["chat", "--no-interactive", "/\(kind.rawValue)"]
+        // V3 treats headless slash commands as model prompts; explicitly select the report-producing harness.
+        let result = try await self.runCommand(
+            arguments: arguments + ["--v2"], timeout: timeout, idleTimeout: idleTimeout, kind: kind)
+        let unsupportedFlag = #"(?m)^error: (?:unexpected argument|unrecognized option|unknown option) "#
+            + #"['"]?--v2(?:['"\s]|$)"#
+        guard result.terminationStatus != 0,
+              Self.stripANSI(result.output).range(of: unsupportedFlag, options: .regularExpression) != nil
+        else { return result }
+        // Older CLIs without harness selection already use the report-producing implementation.
+        return try await self.runCommand(
+            arguments: arguments, timeout: timeout, idleTimeout: idleTimeout, kind: kind)
+    }
+
+    private func runViaPipe(
+        arguments: [String],
+        timeout: TimeInterval,
+        idleTimeout: TimeInterval,
+        activityState state: KiroPipeActivityState) async throws -> KiroCLIResult
+    {
+        try Task.checkCancellation()
+        guard let binary = self.cliBinaryResolver() else {
+            throw KiroStatusProbeError.cliNotFound
+        }
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+
+        var env = TTYCommandRunner.enrichedEnvironment()
+        env["TERM"] = "xterm-256color"
+
+        guard self.pipeProcessRegistry.beginLaunch() else {
+            throw KiroStatusProbeError.cliFailed("App shutdown in progress")
+        }
+        var launchReservationHeld = true
+        defer {
+            if launchReservationHeld {
+                self.pipeProcessRegistry.endLaunch()
+            }
+        }
+
+        let stdoutCapture = ProcessPipeCapture(pipe: stdoutPipe, onData: { state.markActivity() })
+        let stderrCapture = ProcessPipeCapture(pipe: stderrPipe, onData: { state.markActivity() })
+        stdoutCapture.start()
+        stderrCapture.start()
+
+        let process: SpawnedProcessGroup
+        do {
+            try Task.checkCancellation()
+            process = try SpawnedProcessGroup.launch(
+                binary: binary,
+                arguments: arguments,
+                environment: env,
+                stdoutPipe: stdoutPipe,
+                stderrPipe: stderrPipe)
+        } catch {
+            stdoutCapture.stop()
+            stderrCapture.stop()
+            throw error
+        }
+
+        guard self.pipeProcessRegistry.register(
+            process.pid,
+            URL(fileURLWithPath: binary).lastPathComponent)
+        else {
+            await Self.terminateCancelledPipeProcess(
+                process,
+                stdoutCapture: stdoutCapture,
+                stderrCapture: stderrCapture)
+            throw KiroStatusProbeError.cliFailed("App shutdown in progress")
+        }
+        self.pipeProcessRegistry.updateProcessGroup(process.pid, process.processGroup)
+        self.pipeProcessRegistry.endLaunch()
+        launchReservationHeld = false
+        defer { self.pipeProcessRegistry.unregister(process.pid) }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(max(0, timeout)))
+        var stoppedAfterOutput = false
+
+        do {
+            while process.isRunning {
+                try Task.checkCancellation()
+                let now = clock.now
+                if now >= deadline {
+                    stoppedAfterOutput = true
+                    break
+                }
+                if let lastActivity = state.lastActivityAt,
+                   lastActivity.duration(to: now) >= .seconds(max(0, idleTimeout))
+                {
+                    stoppedAfterOutput = true
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        } catch {
+            await Self.terminateCancelledPipeProcess(
+                process,
+                stdoutCapture: stdoutCapture,
+                stderrCapture: stderrCapture)
+            throw error
+        }
+
+        if process.isRunning {
+            await process.terminate()
+            guard !process.isRunning, state.lastActivityAt != nil else {
+                stdoutCapture.stop()
+                stderrCapture.stop()
+                throw KiroStatusProbeError.timeout
+            }
+        }
+        await process.terminateResidualProcesses()
+
+        async let stdoutDataTask = stdoutCapture.finish(timeout: .seconds(1))
+        async let stderrDataTask = stderrCapture.finish(timeout: .seconds(1))
+        let (stdoutData, stderrData) = await (stdoutDataTask, stderrDataTask)
+        if !stdoutCapture.reachedEOF || !stderrCapture.reachedEOF {
+            await process.terminateResidualProcesses()
+        }
+        await process.finish()
+        guard let terminationStatus = process.terminationStatus else {
+            throw KiroStatusProbeError.timeout
+        }
+        return KiroCLIResult(
+            stdout: ProcessPipeCapture.decodeUTF8(stdoutData),
+            stderr: ProcessPipeCapture.decodeUTF8(stderrData),
+            terminationStatus: terminationStatus,
+            stoppedAfterOutput: stoppedAfterOutput)
+    }
+
+    private static func terminateCancelledPipeProcess(
+        _ process: SpawnedProcessGroup,
+        stdoutCapture: ProcessPipeCapture,
+        stderrCapture: ProcessPipeCapture) async
+    {
+        let cleanupTask = Task.detached(priority: .userInitiated) {
+            await process.terminate()
+            stdoutCapture.stop()
+            stderrCapture.stop()
+        }
+        await cleanupTask.value
+    }
+
+    private func runViaPTY(
+        arguments: [String],
+        timeout: TimeInterval,
+        idleTimeout: TimeInterval) throws -> KiroCLIResult
+    {
+        guard let binary = self.cliBinaryResolver() else {
+            throw KiroStatusProbeError.cliNotFound
+        }
+        do {
+            let result = try TTYCommandRunner().run(
+                binary: binary,
+                send: "",
+                options: TTYCommandRunner.Options(
+                    rows: 50,
+                    cols: 200,
+                    timeout: timeout,
+                    idleTimeout: idleTimeout,
+                    extraArgs: arguments,
+                    returnOnEmptyProcessExit: true))
+            switch result.completion {
+            case let .processExited(status):
+                return KiroCLIResult(
+                    stdout: result.text,
+                    stderr: "",
+                    terminationStatus: status,
+                    stoppedAfterOutput: false)
+            case .idleTimeout:
+                return KiroCLIResult(
+                    stdout: result.text,
+                    stderr: "",
+                    terminationStatus: 0,
+                    stoppedAfterOutput: true)
+            case .outputCondition, .deadlineExceeded:
+                throw KiroStatusProbeError.timeout
+            }
+        } catch TTYCommandRunner.Error.binaryNotFound {
+            throw KiroStatusProbeError.cliNotFound
+        } catch TTYCommandRunner.Error.timedOut {
+            throw KiroStatusProbeError.timeout
+        } catch let TTYCommandRunner.Error.launchFailed(message) {
+            throw KiroStatusProbeError.cliFailed(message)
+        }
+    }
+
+    private func runViaPTYAsync(
+        arguments: [String],
+        timeout: TimeInterval,
+        idleTimeout: TimeInterval) async throws -> KiroCLIResult
+    {
+        let task = Task.detached(priority: .userInitiated) {
+            try self.runViaPTY(
+                arguments: arguments,
+                timeout: timeout,
+                idleTimeout: idleTimeout)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private static func validateCommandCompletion(
+        _ result: KiroCLIResult,
+        command: String,
+        allowIdleOutput: @autoclosure () -> Bool) throws
+    {
+        if result.stoppedAfterOutput {
+            guard allowIdleOutput() else { throw KiroStatusProbeError.timeout }
+            return
+        }
+        guard result.terminationStatus == 0 else {
+            let message = Self.stripANSI(result.output).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw KiroStatusProbeError.cliFailed(
+                message.isEmpty
+                    ? "Kiro CLI \(command) failed with status \(result.terminationStatus)."
+                    : message)
+        }
+    }
+
+    func parse(
+        output: String,
+        accountEmail: String? = nil,
+        authMethod: String? = nil,
+        contextUsage: KiroContextUsageSnapshot? = nil) throws -> KiroUsageSnapshot
+    {
+        let stripped = Self.stripANSI(output)
+
+        if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw KiroStatusProbeError.parseError("Empty output from kiro-cli.")
+        }
+
+        let lowered = stripped.lowercased()
+        if lowered.contains("could not retrieve usage information") {
+            throw KiroStatusProbeError.parseError("Kiro CLI could not retrieve usage information.")
+        }
+
+        if Self.isLoginRequired(lowered: lowered) {
+            throw KiroStatusProbeError.notLoggedIn
+        }
+
+        let parsedPlan = Self.parsePlanName(from: stripped)
+        let isManagedPlan = lowered.contains("managed by admin")
+            || lowered.contains("managed by organization")
+
+        let percentage = Self.firstCapture(in: stripped, pattern: #"█+\s*(\d+)%"#)
+        // Keep the CLI's percentage authoritative, even when the credit ratio differs.
+        let creditsPattern = #"\((\d+\.?\d*)\s+of\s+(\d+)\s+covered"#
+        let creditRange = stripped.range(of: creditsPattern, options: .regularExpression)
+        let credits = creditRange.flatMap { range -> (Double, Double)? in
+            let numbers = stripped[range].matches(of: /(\d+\.?\d*)/)
+            guard numbers.count >= 2 else { return nil }
+            return (Double(numbers[0].output.1) ?? 0, Double(numbers[1].output.1) ?? 50)
+        }
+        let (creditsUsed, creditsTotal) = credits ?? (0, 50)
+        let creditsPercent = if let percentage {
+            Double(percentage) ?? 0
+        } else {
+            creditsTotal > 0 ? (creditsUsed / creditsTotal) * 100 : 0
+        }
+        let hasUsageMetrics = percentage != nil || credits != nil
+        // A managed report or explicit breakdown summary can withhold metrics.
+        guard hasUsageMetrics || parsedPlan.isSummary || (parsedPlan.matchedNewFormat && isManagedPlan) else {
+            throw KiroStatusProbeError.parseError(
+                "No recognizable usage patterns found. Kiro CLI output format may have changed.")
+        }
+        let bonusCredits = Self.parseBonusCredits(in: stripped)
+
+        let overagesStatus = Self.firstCapture(
+            in: stripped,
+            pattern: #"(?i)Overages:\s*([^\n]+)"#)
+            .map(Self.cleanInlineValue)
+            .flatMap(\.nilIfEmpty)
+        let overageCreditsUsed = Self.firstCapture(
+            in: stripped,
+            pattern: #"(?i)Credits used:\s*(\d+\.?\d*)"#)
+            .flatMap(Double.init)
+        let estimatedOverageCostUSD = Self.firstCapture(
+            in: stripped,
+            pattern: #"(?i)Est\.\s*cost:\s*\$?(\d+\.?\d*)\s*USD"#)
+            .flatMap(Double.init)
+        let manageURL = Self.firstCapture(
+            in: stripped,
+            pattern: #"(https://app\.kiro\.dev/account/usage)"#)
+
+        return KiroUsageSnapshot(
+            planName: parsedPlan.name,
+            accountEmail: accountEmail?.nilIfEmpty,
+            authMethod: authMethod?.nilIfEmpty,
+            creditsUsed: creditsUsed,
+            creditsTotal: hasUsageMetrics ? creditsTotal : 0,
+            creditsPercent: creditsPercent,
+            hasUsageMetrics: hasUsageMetrics,
+            bonusCreditsUsed: bonusCredits.used,
+            bonusCreditsTotal: bonusCredits.total,
+            bonusExpiryDays: bonusCredits.expiryDays,
+            overagesStatus: overagesStatus,
+            overageCreditsUsed: overageCreditsUsed,
+            estimatedOverageCostUSD: estimatedOverageCostUSD,
+            manageURL: manageURL,
+            contextUsage: contextUsage,
+            resetsAt: hasUsageMetrics ? Self.parseResetDate(in: stripped) : nil,
+            updatedAt: Date())
+    }
+
+    func parseContextUsage(output: String) -> KiroContextUsageSnapshot? {
+        let stripped = Self.stripANSI(output)
+        guard let total = Self.firstCapture(in: stripped, pattern: #"(?i)Context window:\s*(\d+\.?\d*)%\s+used"#)
+            .flatMap(Double.init) else { return nil }
+        return KiroContextUsageSnapshot(
+            totalPercentUsed: total,
+            contextFilesPercent: Self.percent(after: "Context files", in: stripped),
+            toolsPercent: Self.percent(after: "Tools", in: stripped),
+            kiroResponsesPercent: Self.percent(after: "Kiro responses", in: stripped),
+            promptsPercent: Self.percent(after: "Your prompts", in: stripped))
+    }
+
+    private static let ansi = try? NSRegularExpression(pattern: #"\x1B\[[0-9;?]*[A-Za-z]|\x1B\].*?\x07"#)
+
+    private static func stripANSI(_ text: String) -> String {
+        guard text.contains("\u{1B}"), let ansi else { return text }
+        return ansi.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+    }
+
+    private static func parsePlanName(from text: String) -> (name: String, matchedNewFormat: Bool, isSummary: Bool) {
+        if let name = firstCapture(
+            in: text,
+            pattern: #"(?m)^[ \t]*Plan:[ \t]*([^|\r\n]+?)[ \t]*\|[ \t]*[0-9]+[ \t]+usage breakdowns?[ \t]*$"#)?
+            .trimmingCharacters(in: .whitespaces), !name.isEmpty
+        {
+            return (name, true, true)
+        }
+        // Horizontal whitespace keeps an empty label from consuming the next line.
+        if let match = text.range(of: #"Plan:[ \t]*(.+)"#, options: .regularExpression) {
+            let name = text[match].replacingOccurrences(of: "Plan:", with: "").trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { return (name, true, false) }
+        }
+        let name = self.firstCapture(
+            in: text,
+            pattern: #"Estimated Usage[ \t]*\|[^\n|]*\|[ \t]*([A-Z][A-Z0-9 +]+)"#)
+            ?? self.firstCapture(in: text, pattern: #"\|[ \t]*(KIRO[ \t]+[\w+]+)"#)
+        return (name ?? "Kiro", false, false)
+    }
+
+    private static func parseBonusCredits(in text: String) -> (used: Double?, total: Double?, expiryDays: Int?) {
+        let headerPattern = /(?:🎁\h*)?Bonus credits:?/.ignoresCase()
+        let grantPattern = #/
+        (?:(?:🎁\h*)?(.+?):\h*)?
+            (\d+(?:,\d{3})*(?:\.\d*)?)/(\d+(?:,\d{3})*(?:\.\d*)?)
+        (\h+credits\h+used)?(?:,?\h+expires\h+in\h+(\d+)\h+days?)?
+        /#
+        let border = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "┃│|"))
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: border) }
+        let unwrapped = lines.joined(separator: "\n").replacingOccurrences(
+            of: #"\h*\R\h*(expires in \d+ days?)\h*(?=\R|$)"#,
+            with: " $1",
+            options: .regularExpression)
+        var used = 0.0
+        var total = 0.0
+        var expiryDays: Int?
+        var foundGrant = false
+        var inBonusSection = false
+
+        for rawLine in unwrapped.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.wholeMatch(of: headerPattern) != nil {
+                inBonusSection = true
+                continue
+            }
+
+            guard let grant = line.wholeMatch(of: grantPattern),
+                  grant.1?.lowercased().hasSuffix("bonus credits") == true || (inBonusSection && grant.4 != nil),
+                  let grantUsed = Double(grant.2.replacingOccurrences(of: ",", with: "")),
+                  let grantTotal = Double(grant.3.replacingOccurrences(of: ",", with: ""))
+            else {
+                inBonusSection = false
+                continue
+            }
+
+            foundGrant = true
+            used += grantUsed
+            total += grantTotal
+            if let days = grant.5.flatMap({ Int($0) }) {
+                expiryDays = min(expiryDays ?? days, days)
+            }
+        }
+
+        return foundGrant ? (used, total, expiryDays) : (nil, nil, nil)
+    }
+
+    private static func parseResetDate(in text: String) -> Date? {
+        guard let dateStr = self.firstCapture(in: text, pattern: #"resets on (\d{4}-\d{2}-\d{2}|\d{2}/\d{2})"#)
+        else { return nil }
+        if dateStr.contains("-") {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = Calendar.current.timeZone
+            formatter.dateFormat = "yyyy-MM-dd"
+            return formatter.date(from: dateStr)
+        }
+
+        // Format: MM/DD - assume current or next year
+        guard let month = Int(dateStr.prefix(2)), let day = Int(dateStr.suffix(2)) else { return nil }
+
+        let calendar = Calendar.current
+        let now = Date()
+        let year = calendar.component(.year, from: now)
+        if let date = calendar.date(from: DateComponents(year: year, month: month, day: day)), date > now {
+            return date
+        }
+        return calendar.date(from: DateComponents(year: year + 1, month: month, day: day))
+    }
+
+    public static func displayPlanName(_ planName: String) -> String {
+        let cleaned = Self.cleanInlineValue(planName)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: [.regularExpression])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.localizedCaseInsensitiveContains("KIRO") else {
+            return cleaned.isEmpty ? planName : cleaned
+        }
+        return cleaned
+            .split(separator: " ")
+            .map { word in
+                if word.caseInsensitiveCompare("KIRO") == .orderedSame {
+                    return "Kiro"
+                }
+                return word.prefix(1).uppercased() + word.dropFirst().lowercased()
+            }
+            .joined(separator: " ")
+    }
+
+    private static func percent(after label: String, in text: String) -> Double? {
+        self.firstCapture(in: text, pattern: #"(?i)\#(label)\s+(\d+\.?\d*)%"#).flatMap(Double.init)
+    }
+
+    private static func firstCapture(in text: String, pattern: String) -> String? {
+        TextParsing.firstCapture(pattern: pattern, text: text)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanInlineValue(_ text: String) -> String {
+        self.stripANSI(text)
+            .replacingOccurrences(of: #"\x1B|\[[0-9;?]*[A-Za-z]"#, with: "", options: [.regularExpression])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+extension KiroStatusProbe {
+    /// Recent Kiro CLIs can keep their TUI alive indefinitely under a PTY even with `--no-interactive`,
+    /// while older releases emit no output through pipes. Prefer pipes and retain PTY as a bounded fallback.
+    private func runCommand(
+        arguments: [String],
+        timeout: TimeInterval,
+        idleTimeout: TimeInterval,
+        kind: KiroCommandKind) async throws -> KiroCLIResult
+    {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(max(0, timeout)))
+        let fallbackDelay = min(max(0, self.pipeTimeoutCap), max(0, timeout / 2))
+        let pipeActivity = KiroPipeActivityState()
+
+        return try await withThrowingTaskGroup(of: KiroTransportEvent.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                await .pipe(Self.transportOutcome {
+                    try await self.runViaPipe(
+                        arguments: arguments,
+                        timeout: timeout,
+                        idleTimeout: idleTimeout,
+                        activityState: pipeActivity)
+                })
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(fallbackDelay))
+                return .fallbackReady
+            }
+
+            var ptyStarted = false
+            var pipeFinishedWithoutAcceptedResult = false
+            var pendingPTY: Result<KiroCLIResult, KiroStatusProbeError>?
+            while let event = try await group.next() {
+                try Task.checkCancellation()
+                switch event {
+                case .fallbackReady:
+                    guard !ptyStarted, pipeActivity.lastActivityAt == nil else { continue }
+                case let .pipe(.result(result)):
+                    let now = clock.now
+                    if self.shouldAcceptPipeResult(result, for: kind) {
+                        try Self.ensureAcceptedResultBeforeDeadline(output: result.output, deadline: deadline, now: now)
+                        return result
+                    }
+                    pipeFinishedWithoutAcceptedResult = true
+                    Self.logger.debug("Kiro pipe \(kind.rawValue) output was incomplete; awaiting PTY fallback")
+                case .pipe(.failure(.timeout)):
+                    pipeFinishedWithoutAcceptedResult = true
+                    Self.logger.debug("Kiro pipe \(kind.rawValue) probe timed out; awaiting PTY fallback")
+                    // Only incomplete output can trigger an early PTY launch. A timeout waits for the timer.
+                    if !ptyStarted { continue }
+                case let .pipe(.failure(error)):
+                    throw error
+                case .pipe(.cancelled), .pty(.cancelled):
+                    throw CancellationError()
+                case let .pty(.result(result)):
+                    if self.shouldAcceptPTYResult(result, for: kind) || pipeFinishedWithoutAcceptedResult {
+                        guard clock.now <= deadline else { throw KiroStatusProbeError.timeout }
+                        return result
+                    }
+                    pendingPTY = .success(result)
+                    continue
+                case let .pty(.failure(error)):
+                    if pipeFinishedWithoutAcceptedResult { throw error }
+                    pendingPTY = .failure(error)
+                    continue
+                }
+
+                // A failed or incomplete PTY cannot preempt a still-running pipe.
+                if let pendingPTY {
+                    guard clock.now <= deadline else { throw KiroStatusProbeError.timeout }
+                    return try pendingPTY.get()
+                }
+                guard !ptyStarted else { continue }
+                let remaining = Self.timeInterval(from: clock.now.duration(to: deadline))
+                guard remaining > 0 else {
+                    if pipeFinishedWithoutAcceptedResult { throw KiroStatusProbeError.timeout }
+                    continue
+                }
+                ptyStarted = true
+                group.addTask {
+                    await .pty(Self.transportOutcome {
+                        try await self.runViaPTYAsync(
+                            arguments: arguments,
+                            timeout: remaining,
+                            idleTimeout: min(idleTimeout, remaining))
+                    })
+                }
+            }
+            throw KiroStatusProbeError.timeout
+        }
+    }
+
+    private static func transportOutcome(_ run: () async throws -> KiroCLIResult) async -> KiroTransportOutcome {
+        do {
+            return try await .result(run())
+        } catch is CancellationError {
+            return .cancelled
+        } catch let error as KiroStatusProbeError {
+            return .failure(error)
+        } catch {
+            return .failure(.cliFailed(error.localizedDescription))
+        }
+    }
+
+    private func shouldAcceptPipeResult(_ result: KiroCLIResult, for kind: KiroCommandKind) -> Bool {
+        let output = result.output
+        if Self.isLoginRequired(output) {
+            return true
+        }
+
+        switch kind {
+        case .whoAmI:
+            let account = self.parseWhoAmIOutput(output)
+            return account.authMethod != nil || account.email != nil
+        case .usage:
+            return (try? self.parse(output: output)) != nil
+        case .context:
+            if self.parseContextUsage(output: output) != nil {
+                return true
+            }
+            return result.terminationStatus == 0
+                && !result.stoppedAfterOutput
+                && output.isEmpty
+        }
+    }
+
+    static func ensureAcceptedResultBeforeDeadline(
+        output: String,
+        deadline: ContinuousClock.Instant,
+        now: ContinuousClock.Instant) throws
+    {
+        if now > deadline, !self.isLoginRequired(output) {
+            throw KiroStatusProbeError.timeout
+        }
+    }
+
+    private func shouldAcceptPTYResult(_ result: KiroCLIResult, for kind: KiroCommandKind) -> Bool {
+        result.terminationStatus == 0
+            ? self.shouldAcceptPipeResult(result, for: kind)
+            : Self.isLoginRequired(result.output)
+    }
+
+    fileprivate static func timeInterval(from duration: Duration) -> TimeInterval {
+        let components = duration.components
+        return max(
+            0,
+            TimeInterval(components.seconds)
+                + TimeInterval(components.attoseconds) / 1_000_000_000_000_000_000)
+    }
+}
+
+extension String {
+    fileprivate var nilIfEmpty: String? {
+        self.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : self
+    }
+}
+
+extension KiroStatusProbe {
+    private static func usageLimitsSnapshot(
+        _ limits: KiroUsageLimits?,
+        account: KiroAccountInfo?) -> KiroUsageSnapshot?
+    {
+        guard let limits, limits.hasPlanMetrics else { return nil }
+        return KiroUsageSnapshot(
+            planName: "Kiro",
+            accountEmail: account?.email?.nilIfEmpty,
+            authMethod: account?.authMethod?.nilIfEmpty,
+            creditsUsed: 0,
+            creditsTotal: 0,
+            creditsPercent: 0,
+            hasUsageMetrics: false,
+            bonusCreditsUsed: nil,
+            bonusCreditsTotal: nil,
+            bonusExpiryDays: nil,
+            resetsAt: nil,
+            updatedAt: Date())
+            .withUsageLimits(limits)
+    }
+}

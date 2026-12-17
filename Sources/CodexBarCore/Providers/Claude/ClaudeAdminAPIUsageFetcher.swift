@@ -1,0 +1,308 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public enum ClaudeAdminAPIUsageError: LocalizedError, Sendable, Equatable {
+    case missingCredentials
+    case networkError(String)
+    case apiError(endpoint: String, statusCode: Int)
+    case parseFailed(endpoint: String, message: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingCredentials:
+            "Missing Anthropic Admin API key."
+        case let .networkError(message):
+            "Claude API usage network error: \(message)"
+        case let .apiError(endpoint, statusCode):
+            "Claude API usage \(endpoint) error: HTTP \(statusCode)"
+        case let .parseFailed(endpoint, message):
+            "Failed to parse Claude API usage \(endpoint): \(message)"
+        }
+    }
+}
+
+public enum ClaudeAdminAPIUsageFetcher {
+    public static let costReportURL = URL(string: "https://api.anthropic.com/v1/organizations/cost_report")!
+    public static let messagesUsageURL =
+        URL(string: "https://api.anthropic.com/v1/organizations/usage_report/messages")!
+
+    private static let anthropicVersion = "2023-06-01"
+    private static let timeoutSeconds: TimeInterval = 20
+    private static let maxDailyBuckets = 31
+
+    public static func fetchUsage(
+        apiKey: String,
+        workspaceSpendEnabled: Bool = false,
+        costURL: URL = Self.costReportURL,
+        messagesURL: URL = Self.messagesUsageURL,
+        session transport: any ProviderHTTPTransport = ProviderHTTPClient.shared,
+        now: Date = Date()) async throws -> ClaudeAdminAPIUsageSnapshot
+    {
+        let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ClaudeAdminAPIUsageError.missingCredentials
+        }
+
+        let calendar = Self.utcCalendar
+        let today = calendar.startOfDay(for: now)
+        let start = calendar.date(byAdding: .day, value: -(Self.maxDailyBuckets - 1), to: today) ?? today
+        let end = calendar.date(byAdding: .day, value: 1, to: today) ?? now
+        let timestamp = Self.rfc3339Formatter()
+        let range = [
+            URLQueryItem(name: "starting_at", value: timestamp.string(from: start)),
+            URLQueryItem(name: "ending_at", value: timestamp.string(from: end)),
+            URLQueryItem(name: "bucket_width", value: "1d"),
+            URLQueryItem(name: "limit", value: String(Self.maxDailyBuckets)),
+        ]
+        func url(_ base: URL, grouping: [String]) -> URL {
+            var components = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+            components.queryItems = range + grouping.map { URLQueryItem(name: "group_by[]", value: $0) }
+            return components.url!
+        }
+
+        let costs: ReportResponse<CostResult> = try await Self.fetchReport(
+            url: url(costURL, grouping: workspaceSpendEnabled ? ["description", "workspace_id"] : ["description"]),
+            apiKey: trimmed,
+            endpoint: "cost_report",
+            transport: transport)
+        let messages: ReportResponse<MessagesResult> = try await Self.fetchReport(
+            url: url(messagesURL, grouping: ["model"]),
+            apiKey: trimmed,
+            endpoint: "messages",
+            transport: transport)
+        return Self.makeSnapshot(
+            costs: costs,
+            messages: messages,
+            now: now,
+            calendar: calendar,
+            workspaceSpendEnabled: workspaceSpendEnabled)
+    }
+
+    private static func fetchReport<Result: Decodable>(
+        url: URL,
+        apiKey: String,
+        endpoint: String,
+        transport: any ProviderHTTPTransport) async throws -> ReportResponse<Result>
+    {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = Self.timeoutSeconds
+        request.setValue(Self.anthropicVersion, forHTTPHeaderField: "anthropic-version")
+        request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("CodexBar/1.0", forHTTPHeaderField: "User-Agent")
+
+        let response: ProviderHTTPResponse
+        do {
+            response = try await transport.response(for: request)
+        } catch {
+            throw ClaudeAdminAPIUsageError.networkError(error.localizedDescription)
+        }
+
+        guard response.statusCode == 200 else {
+            throw ClaudeAdminAPIUsageError.apiError(endpoint: endpoint, statusCode: response.statusCode)
+        }
+        do {
+            return try JSONDecoder().decode(ReportResponse<Result>.self, from: response.data)
+        } catch {
+            throw ClaudeAdminAPIUsageError.parseFailed(endpoint: endpoint, message: error.localizedDescription)
+        }
+    }
+
+    private static func makeSnapshot(
+        costs: ReportResponse<CostResult>,
+        messages: ReportResponse<MessagesResult>,
+        now: Date,
+        calendar: Calendar,
+        workspaceSpendEnabled: Bool) -> ClaudeAdminAPIUsageSnapshot
+    {
+        var accumulators: [String: DailyAccumulator] = [:]
+
+        for bucket in costs.data {
+            var accumulator = accumulators[bucket.startingAt] ?? DailyAccumulator(
+                startingAt: bucket.startingAt,
+                endingAt: bucket.endingAt)
+            for result in bucket.results {
+                // Anthropic Usage & Cost API docs define `amount` as a decimal string in lowest USD units.
+                let value = Self.usdFromAnthropicLowestUnitAmount(result.amount)
+                accumulator.costUSD += value
+                let item = Self.displayName(result.description ?? result.costType, fallback: "Claude API")
+                accumulator.costItems[item, default: 0] += value
+            }
+            accumulators[bucket.startingAt] = accumulator
+        }
+
+        for bucket in messages.data {
+            var accumulator = accumulators[bucket.startingAt] ?? DailyAccumulator(
+                startingAt: bucket.startingAt,
+                endingAt: bucket.endingAt)
+            for result in bucket.results {
+                let input = result.uncachedInputTokens ?? 0
+                let cacheCreation = result.cacheCreation?.totalInputTokens ?? 0
+                let cacheRead = result.cacheReadInputTokens ?? 0
+                let output = result.outputTokens ?? 0
+                let total = input + cacheCreation + cacheRead + output
+                let model = ClaudeAdminAPIUsageSnapshot.ModelBreakdown(
+                    name: Self.displayName(result.model, fallback: "Claude API"),
+                    inputTokens: input,
+                    cacheCreationInputTokens: cacheCreation,
+                    cacheReadInputTokens: cacheRead,
+                    outputTokens: output,
+                    totalTokens: total)
+                accumulator.totals.add(model)
+                accumulator.models[model.name, default: .init()].add(model)
+            }
+            accumulators[bucket.startingAt] = accumulator
+        }
+
+        let timestamp = Self.rfc3339Formatter()
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.timeZone = calendar.timeZone
+        day.dateFormat = "yyyy-MM-dd"
+        let daily = accumulators.values
+            .compactMap { $0.makeBucket(timestamp: timestamp, day: day) }
+            .filter { $0.startTime <= now }
+            .sorted { $0.startTime < $1.startTime }
+        var workspaces: [String: Double] = [:]
+        if workspaceSpendEnabled {
+            let includedDays = Set(daily.suffix(30).map(\.startTime))
+            for bucket in costs.data {
+                guard let start = timestamp.date(from: bucket.startingAt),
+                      includedDays.contains(start) else { continue }
+                for result in bucket.results {
+                    let name = Self.displayName(result.workspaceID, fallback: "Default")
+                    workspaces[name, default: 0] += Self.usdFromAnthropicLowestUnitAmount(result.amount)
+                }
+            }
+        }
+        return ClaudeAdminAPIUsageSnapshot(
+            daily: daily,
+            updatedAt: now,
+            workspaceCosts: workspaceSpendEnabled ? ClaudeAdminAPIUsageSnapshot.sortedCosts(workspaces) : nil)
+    }
+
+    private static func displayName(_ raw: String?, fallback: String) -> String {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return fallback
+        }
+        return trimmed
+    }
+
+    private static func usdFromAnthropicLowestUnitAmount(_ raw: String) -> Double {
+        (Double(raw) ?? 0) / 100
+    }
+
+    private static var utcCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "en_US_POSIX")
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    private static func rfc3339Formatter() -> ISO8601DateFormatter {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter
+    }
+}
+
+private struct DailyAccumulator {
+    let startingAt: String
+    let endingAt: String
+    var costUSD: Double = 0
+    var totals = ClaudeAdminAPIUsageSnapshot.ModelAccumulator()
+    var costItems: [String: Double] = [:]
+    var models: [String: ClaudeAdminAPIUsageSnapshot.ModelAccumulator] = [:]
+
+    func makeBucket(timestamp: ISO8601DateFormatter, day: DateFormatter) -> ClaudeAdminAPIUsageSnapshot.DailyBucket? {
+        guard let start = timestamp.date(from: self.startingAt),
+              let end = timestamp.date(from: self.endingAt)
+        else { return nil }
+        return ClaudeAdminAPIUsageSnapshot.DailyBucket(
+            day: day.string(from: start),
+            startTime: start,
+            endTime: end,
+            costUSD: self.costUSD,
+            inputTokens: self.totals.inputTokens,
+            cacheCreationInputTokens: self.totals.cacheCreationInputTokens,
+            cacheReadInputTokens: self.totals.cacheReadInputTokens,
+            outputTokens: self.totals.outputTokens,
+            totalTokens: self.totals.totalTokens,
+            costItems: ClaudeAdminAPIUsageSnapshot.sortedCosts(self.costItems),
+            models: ClaudeAdminAPIUsageSnapshot.sortedModels(self.models))
+    }
+}
+
+private struct ReportResponse<Result: Decodable>: Decodable {
+    let data: [ReportBucket<Result>]
+    let hasMore: Bool?
+    let nextPage: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case data
+        case hasMore = "has_more"
+        case nextPage = "next_page"
+    }
+}
+
+private struct ReportBucket<Result: Decodable>: Decodable {
+    let startingAt: String
+    let endingAt: String
+    let results: [Result]
+
+    private enum CodingKeys: String, CodingKey {
+        case startingAt = "starting_at"
+        case endingAt = "ending_at"
+        case results
+    }
+}
+
+private struct CostResult: Decodable {
+    let currency: String?
+    let amount: String
+    let description: String?
+    let costType: String?
+    let workspaceID: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case currency
+        case amount
+        case description
+        case costType = "cost_type"
+        case workspaceID = "workspace_id"
+    }
+}
+
+private struct MessagesResult: Decodable {
+    let uncachedInputTokens: Int?
+    let cacheCreation: CacheCreation?
+    let cacheReadInputTokens: Int?
+    let outputTokens: Int?
+    let model: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case uncachedInputTokens = "uncached_input_tokens"
+        case cacheCreation = "cache_creation"
+        case cacheReadInputTokens = "cache_read_input_tokens"
+        case outputTokens = "output_tokens"
+        case model
+    }
+}
+
+private struct CacheCreation: Decodable {
+    let ephemeral1HInputTokens: Int?
+    let ephemeral5MInputTokens: Int?
+
+    var totalInputTokens: Int {
+        (self.ephemeral1HInputTokens ?? 0) + (self.ephemeral5MInputTokens ?? 0)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ephemeral1HInputTokens = "ephemeral_1h_input_tokens"
+        case ephemeral5MInputTokens = "ephemeral_5m_input_tokens"
+    }
+}

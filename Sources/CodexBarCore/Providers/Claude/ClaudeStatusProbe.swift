@@ -1,0 +1,1185 @@
+import Foundation
+
+public struct ClaudeStatusSnapshot: Sendable {
+    public let sessionPercentLeft: Int?
+    public let weeklyPercentLeft: Int?
+    public let opusPercentLeft: Int?
+    public let extraRateWindows: [NamedRateWindow]
+    public let accountEmail: String?
+    public let accountOrganization: String?
+    public let loginMethod: String?
+    public let primaryResetDescription: String?
+    public let secondaryResetDescription: String?
+    public let opusResetDescription: String?
+    public let rawText: String
+    public let providerCost: ProviderCostSnapshot?
+
+    public init(
+        sessionPercentLeft: Int?,
+        weeklyPercentLeft: Int?,
+        opusPercentLeft: Int?,
+        accountEmail: String?,
+        accountOrganization: String?,
+        loginMethod: String?,
+        primaryResetDescription: String?,
+        secondaryResetDescription: String?,
+        opusResetDescription: String?,
+        rawText: String,
+        extraRateWindows: [NamedRateWindow] = [],
+        providerCost: ProviderCostSnapshot? = nil)
+    {
+        self.sessionPercentLeft = sessionPercentLeft
+        self.weeklyPercentLeft = weeklyPercentLeft
+        self.opusPercentLeft = opusPercentLeft
+        self.extraRateWindows = extraRateWindows
+        self.accountEmail = accountEmail
+        self.accountOrganization = accountOrganization
+        self.loginMethod = loginMethod
+        self.primaryResetDescription = primaryResetDescription
+        self.secondaryResetDescription = secondaryResetDescription
+        self.opusResetDescription = opusResetDescription
+        self.rawText = rawText
+        self.providerCost = providerCost
+    }
+}
+
+public struct ClaudeAccountIdentity: Sendable {
+    public let accountEmail: String?
+    public let accountOrganization: String?
+    public let loginMethod: String?
+
+    public init(accountEmail: String?, accountOrganization: String?, loginMethod: String?) {
+        self.accountEmail = accountEmail
+        self.accountOrganization = accountOrganization
+        self.loginMethod = loginMethod
+    }
+}
+
+public enum ClaudeStatusProbeError: LocalizedError, Sendable {
+    case claudeNotInstalled
+    case authenticationFailed(String)
+    case parseFailed(String)
+    case timedOut
+
+    public var errorDescription: String? {
+        switch self {
+        case .claudeNotInstalled:
+            "Claude CLI is not installed or not on PATH."
+        case let .authenticationFailed(message):
+            message
+        case let .parseFailed(msg):
+            "Could not parse Claude usage: \(msg)"
+        case .timedOut:
+            "Claude usage probe timed out."
+        }
+    }
+}
+
+/// Runs `claude` inside a PTY, sends `/usage`, and parses the rendered text panel.
+public struct ClaudeStatusProbe: Sendable {
+    public static let subscriptionQuotaUnavailableDescription =
+        "Claude CLI /usage returned a subscription notice without session quota data. " +
+        "Local cost and token history remain available."
+
+    private static let usageInsightsMarker = "What's contributing to your limits usage?"
+
+    public var claudeBinary: String = "claude"
+    public var timeout: TimeInterval = 20.0
+    public var keepCLISessionsAlive: Bool = false
+    @ProcessEnvironment public var environment: [String: String] = ProcessInfo.processInfo.environment
+    private static let log = CodexBarLog.logger(LogCategories.provider(.claude, scope: "probe"))
+    #if DEBUG
+    public typealias FetchOverride = @Sendable (String, TimeInterval, Bool) async throws -> ClaudeStatusSnapshot
+    @TaskLocal static var fetchOverride: FetchOverride?
+    /// Stands in for CodexBar's dedicated probe directory, so tests never use the real Application Support folder.
+    @TaskLocal static var dedicatedProbeDirectoryOverrideForTesting: URL?
+    #endif
+
+    public init(
+        claudeBinary: String = "claude",
+        timeout: TimeInterval = 20.0,
+        keepCLISessionsAlive: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment)
+    {
+        self.claudeBinary = claudeBinary
+        self.timeout = timeout
+        self.keepCLISessionsAlive = keepCLISessionsAlive
+        self.environment = environment
+    }
+
+    #if DEBUG
+    public static var currentFetchOverrideForTesting: FetchOverride? {
+        self.fetchOverride
+    }
+
+    public static func withFetchOverrideForTesting<T>(
+        _ override: FetchOverride?,
+        operation: () async throws -> T) async rethrows -> T
+    {
+        try await self.$fetchOverride.withValue(override) {
+            try await operation()
+        }
+    }
+
+    public static func withFetchOverrideForTesting<T>(
+        _ override: FetchOverride?,
+        operation: () async -> T) async -> T
+    {
+        await self.$fetchOverride.withValue(override) {
+            await operation()
+        }
+    }
+    #endif
+
+    public func fetch() async throws -> ClaudeStatusSnapshot {
+        let resolved = Self.resolvedBinaryPath(binaryName: self.claudeBinary, environment: self.environment)
+        guard let resolved, Self.isBinaryAvailable(resolved) else {
+            throw ClaudeStatusProbeError.claudeNotInstalled
+        }
+
+        // Run commands sequentially through a shared Claude session to avoid warm-up churn.
+        let timeout = self.timeout
+        let keepAlive = self.keepCLISessionsAlive
+        let accountScope = ClaudeAccountProfile.sessionScope(environment: self.environment)
+        #if DEBUG
+        if let override = Self.fetchOverride {
+            return try await override(resolved, timeout, keepAlive)
+        }
+        #endif
+        do {
+            var usage = try await Self.capture(
+                subcommand: "/usage",
+                binary: resolved,
+                accountScope: accountScope,
+                timeout: timeout,
+                environment: self.environment)
+            if !Self.usageOutputLooksRelevant(usage) {
+                Self.log.debug("Claude CLI /usage looked like startup output; retrying once")
+                usage = try await Self.capture(
+                    subcommand: "/usage",
+                    binary: resolved,
+                    accountScope: accountScope,
+                    timeout: max(timeout, 14),
+                    environment: self.environment)
+            }
+            // `/status` only enriches a valid usage snapshot with identity. Terminal usage errors and loading stalls
+            // cannot be repaired by it, so fail now instead of paying for another interactive CLI round trip.
+            _ = try Self.parse(text: usage)
+            let status = try? await Self.capture(
+                subcommand: "/status",
+                binary: resolved,
+                accountScope: accountScope,
+                timeout: min(timeout, 12),
+                environment: self.environment)
+            let snap = try Self.parse(text: usage, statusText: status)
+
+            Self.log.info("Claude CLI scrape ok", metadata: [
+                "sessionPercentLeft": "\(snap.sessionPercentLeft ?? -1)",
+                "weeklyPercentLeft": "\(snap.weeklyPercentLeft ?? -1)",
+                "opusPercentLeft": "\(snap.opusPercentLeft ?? -1)",
+            ])
+            if !keepAlive {
+                await Self.resetTransientCLISessionAndCleanupProbeArtifacts(environment: self.environment)
+            }
+            return snap
+        } catch {
+            if !keepAlive {
+                await Self.resetTransientCLISessionAndCleanupProbeArtifacts(environment: self.environment)
+            }
+            throw error
+        }
+    }
+
+    private static func resetTransientCLISessionAndCleanupProbeArtifacts(environment: [String: String]) async {
+        await ClaudeCLISession.current.reset()
+        let removed = ClaudeProbeSessionArtifactCleaner.cleanupProbeSessionArtifacts(environment: environment)
+        guard !removed.isEmpty else { return }
+        Self.log.debug("Claude probe session artifacts removed", metadata: ["count": "\(removed.count)"])
+    }
+}
+
+extension ClaudeStatusProbe {
+    // MARK: - Parsing helpers
+
+    private static func cleanCapture(_ text: String) -> String {
+        self.withoutInsights(ClaudeCLIScreen.render(text, preservePlainReports: true))
+    }
+
+    /// Keep the heading to classify insights-only reports, but exclude tool names and usage-share percentages.
+    private static func withoutInsights(_ rendered: String) -> String {
+        guard let insights = rendered.range(of: self.usageInsightsMarker, options: .caseInsensitive)
+        else { return rendered }
+        return String(rendered[..<insights.upperBound])
+    }
+
+    private struct LabelLine {
+        static let session = LabelLine("Current session")
+        static let allModels = LabelLine("Current week (all models)")
+        static let opusLabels = ["Current week (Opus)", "Current week (Sonnet only)", "Current week (Sonnet)"]
+            .map(LabelLine.init)
+
+        private static let weekly = try? NSRegularExpression(
+            pattern: #"current\s*week\s*\(([^)]+)\)"#,
+            options: [.caseInsensitive])
+
+        let text: String
+        let normalized: String
+        let model: String?
+        let normalizedModel: String?
+
+        init(_ text: String) {
+            self.text = text
+            self.normalized = ClaudeStatusProbe.normalizedForLabelSearch(text)
+            if let match = Self.weekly?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let range = Range(match.range(at: 1), in: text)
+            {
+                self.model = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                self.model = nil
+            }
+            self.normalizedModel = self.model.map(ClaudeStatusProbe.normalizedForLabelSearch)
+        }
+
+        func matches(_ label: Self, fuzzy: Bool) -> Bool {
+            guard let expected = label.normalizedModel else { return self.normalized.contains(label.normalized) }
+            guard let actual = self.normalizedModel else { return false }
+            if fuzzy {
+                return ClaudeStatusProbe.isAllModelsWeeklyModel(actual)
+            }
+            return actual == expected
+        }
+
+        func startsAnotherWindow(than label: Self, fuzzy: Bool = false) -> Bool {
+            self.normalized.hasPrefix("current") && !self.matches(label, fuzzy: fuzzy)
+        }
+    }
+
+    public static func parse(text: String, statusText: String? = nil) throws -> ClaudeStatusSnapshot {
+        let rendered = ClaudeCLIScreen.render(text, preservePlainReports: true)
+        let clean = Self.withoutInsights(rendered)
+        let statusClean = statusText.map(Self.cleanCapture)
+        guard !clean.isEmpty else { throw ClaudeStatusProbeError.timedOut }
+
+        let shouldDump = ProcessInfo.processInfo.environment["DEBUG_CLAUDE_DUMP"] == "1"
+
+        if let usageError = self.extractUsageError(text: clean) {
+            Self.dumpIfNeeded(
+                enabled: shouldDump,
+                reason: "usageError: \(usageError)",
+                usage: clean,
+                status: statusText)
+            throw self.usageProbeError(message: usageError)
+        }
+
+        // Ignore startup fragments, including the status line's context meter, before the latest usage panel.
+        let usagePanelText = self.trimToLatestUsagePanel(clean) ?? clean
+        if self.isUsageStillLoading(text: usagePanelText) {
+            Self.dumpIfNeeded(enabled: shouldDump, reason: "usage still loading", usage: clean, status: statusText)
+            throw ClaudeStatusProbeError.parseFailed("Claude CLI /usage is still loading usage data.")
+        }
+
+        let labelContext = usagePanelText.components(separatedBy: .newlines).map(LabelLine.init)
+
+        func percent(_ label: LabelLine) -> Int? {
+            Self.extractValue(label, context: labelContext, lineLimit: 12, extract: Self.percentFromLine)
+        }
+        func reset(_ label: LabelLine) -> String? {
+            Self.extractValue(label, context: labelContext, lineLimit: 14, extract: Self.resetFromLine)
+        }
+        var sessionPct = percent(.session)
+        let weeklyPct = percent(.allModels)
+        let opusPct = LabelLine.opusLabels.lazy.compactMap(percent).first
+
+        // Without a session row, the first percentage belongs to a weekly window. A near-complete
+        // Current session label still allows recovery from a garbled TUI row ("Curretsession").
+        if sessionPct == nil,
+           labelContext.contains(where: { self.matchesLabel($0.normalized, "currentsession", within: 1) })
+        {
+            sessionPct = self.firstPercent(usagePanelText)
+        }
+
+        let identity = Self.extractIdentity(usageText: clean, statusText: statusClean)
+
+        let sessionReset = reset(.session)
+        let weeklyReset = reset(.allModels)
+        let opusReset = LabelLine.opusLabels.lazy.compactMap(reset).first
+        let extraRateWindows = self.extraRateWindows(context: labelContext, fallbackResetDescription: weeklyReset)
+
+        let spendPanel = clean == rendered ? usagePanelText : Self.trimToLatestUsagePanel(rendered) ?? rendered
+        let providerCost = ClaudeCLISpendCapParser.parse(spendPanel)
+        guard sessionPct != nil || weeklyPct != nil || opusPct != nil || !extraRateWindows.isEmpty
+            || providerCost != nil
+        else {
+            Self.dumpIfNeeded(
+                enabled: shouldDump,
+                reason: "missing session label",
+                usage: clean,
+                status: statusText)
+            if shouldDump {
+                let tail = usagePanelText.suffix(1800)
+                let snippet = tail.isEmpty ? "(empty)" : String(tail)
+                throw ClaudeStatusProbeError.parseFailed(
+                    "Missing Current session.\n\n--- Clean usage tail ---\n\(snippet)")
+            }
+            throw ClaudeStatusProbeError.parseFailed("Missing Current session.")
+        }
+
+        return ClaudeStatusSnapshot(
+            sessionPercentLeft: sessionPct,
+            weeklyPercentLeft: weeklyPct,
+            opusPercentLeft: opusPct,
+            accountEmail: identity.accountEmail,
+            accountOrganization: identity.accountOrganization,
+            loginMethod: identity.loginMethod,
+            primaryResetDescription: sessionReset,
+            secondaryResetDescription: weeklyReset,
+            opusResetDescription: opusReset,
+            rawText: text + (statusText ?? ""),
+            extraRateWindows: extraRateWindows,
+            providerCost: providerCost)
+    }
+
+    public static func parseIdentity(usageText: String?, statusText: String?) -> ClaudeAccountIdentity {
+        let usageClean = usageText.map(Self.cleanCapture) ?? ""
+        let statusClean = statusText.map(Self.cleanCapture)
+        return self.extractIdentity(usageText: usageClean, statusText: statusClean)
+    }
+
+    public static func fetchIdentity(
+        timeout: TimeInterval = 12.0,
+        environment: [String: String] = ProcessInfo.processInfo.environment) async throws -> ClaudeAccountIdentity
+    {
+        let resolved = self.resolvedBinaryPath(binaryName: "claude", environment: environment)
+        guard let resolved, self.isBinaryAvailable(resolved) else {
+            throw ClaudeStatusProbeError.claudeNotInstalled
+        }
+        let statusText = try await Self.capture(
+            subcommand: "/status",
+            binary: resolved,
+            accountScope: ClaudeAccountProfile.sessionScope(environment: environment),
+            timeout: timeout,
+            environment: environment)
+        return Self.parseIdentity(usageText: nil, statusText: statusText)
+    }
+
+    public static func touchOAuthAuthPath(
+        timeout: TimeInterval = 8,
+        environment: [String: String] = ProcessInfo.processInfo.environment) async throws
+    {
+        let resolved = self.resolvedBinaryPath(binaryName: "claude", environment: environment)
+        guard let resolved, self.isBinaryAvailable(resolved) else {
+            throw ClaudeStatusProbeError.claudeNotInstalled
+        }
+        do {
+            // Use a more robust capture configuration than the standard `/status` scrape:
+            // - Avoid the short idle-timeout which can terminate the session while CLI auth checks are still running.
+            // - We intentionally do not parse output here; success is "the command ran without timing out".
+            _ = try await ClaudeCLISession.current.capture(
+                subcommand: "/status",
+                binary: resolved,
+                accountScope: ClaudeAccountProfile.sessionScope(environment: environment),
+                timeout: timeout,
+                environment: environment,
+                idleTimeout: nil,
+                stopOnSubstrings: [],
+                settleAfterStop: 0.8,
+                sendEnterEvery: 0.8)
+            await ClaudeCLISession.current.reset()
+        } catch {
+            await ClaudeCLISession.current.reset()
+            throw error
+        }
+    }
+
+    public static func isClaudeBinaryAvailable(
+        environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool
+    {
+        let resolved = self.resolvedBinaryPath(binaryName: "claude", environment: environment)
+        return self.isBinaryAvailable(resolved)
+    }
+
+    /// Prefer exact labels to garbled duplicates, and never scan past another quota's heading.
+    private static func extractValue<Value>(
+        _ label: LabelLine,
+        context: [LabelLine],
+        lineLimit: Int,
+        extract: (String) -> Value?) -> Value?
+    {
+        // Prefer an exact all-models heading before tolerating a garbled one such as "all modls".
+        let allowFuzzy = label.normalizedModel == "allmodels"
+        for fuzzy in allowFuzzy ? [false, true] : [false] {
+            for (index, line) in context.enumerated() where line.matches(label, fuzzy: fuzzy) {
+                for candidate in context.dropFirst(index).prefix(lineLimit) {
+                    if candidate.startsAnotherWindow(than: label, fuzzy: fuzzy) { break }
+                    if let value = extract(candidate.text) { return value }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func usageOutputLooksRelevant(_ text: String) -> Bool {
+        let normalized = ClaudeCLIScreen.render(text, preservePlainReports: true).lowercased()
+            .filter { !$0.isWhitespace }
+        return normalized.contains("currentsession")
+            || normalized.contains("currentweek")
+            || normalized.contains("usagecredits")
+            || normalized.contains("loadingusage")
+            || normalized.contains("failedtoloadusagedata")
+            || self.usageCaptureHasSubscriptionNotice(normalized)
+    }
+
+    private static func extraRateWindows(context: [LabelLine], fallbackResetDescription: String?) -> [NamedRateWindow] {
+        var indexByModel: [String: Int] = [:]
+        var readings: [(name: String, percentLeft: Int, reset: String?)] = []
+        for (index, line) in context.enumerated() {
+            guard let modelName = line.model, let normalizedModel = line.normalizedModel,
+                  !normalizedModel.isEmpty, !self.isAllModelsWeeklyModel(normalizedModel),
+                  !["opus", "sonnet", "sonnetonly"].contains(normalizedModel) else { continue }
+
+            var percentLeft: Int?
+            var resetDescription: String?
+            for candidate in context.dropFirst(index).prefix(14) {
+                if candidate.startsAnotherWindow(than: line) { break }
+                percentLeft = percentLeft ?? self.percentFromLine(candidate.text)
+                resetDescription = resetDescription ?? self.resetFromLine(candidate.text)
+                if percentLeft != nil, resetDescription != nil { break }
+            }
+            guard let percentLeft else { continue }
+            // Resolve reset dates only for the last complete redraw of each model, in first-seen order.
+            let reading = (modelName, percentLeft, resetDescription ?? fallbackResetDescription)
+            if let index = indexByModel[normalizedModel] {
+                readings[index] = reading
+            } else {
+                indexByModel[normalizedModel] = readings.endIndex
+                readings.append(reading)
+            }
+        }
+
+        return readings.map { name, percentLeft, reset in
+            NamedRateWindow(
+                id: "claude-weekly-scoped-\(TextParsing.slug(name))",
+                title: self.normalizedForLabelSearch(name).hasSuffix("only") ? name : "\(name) only",
+                window: RateWindow(
+                    usedPercent: 100 - Double(percentLeft),
+                    windowMinutes: 7 * 24 * 60,
+                    resetsAt: self.parseResetDate(from: reset, expectedWindow: 7 * 24 * 60 * 60),
+                    resetDescription: reset))
+        }
+    }
+
+    /// Allow optional Unicode whitespace before % to handle CLI formatting changes.
+    private static let percentPattern = try? NSRegularExpression(pattern: #"([0-9]{1,3}(?:\.[0-9]+)?)\p{Zs}*%"#)
+
+    private static func percentFromLine(_ line: String) -> Int? {
+        guard !self.isLikelyStatusContextLine(line),
+              let match = self.percentPattern?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let range = Range(match.range(at: 1), in: line) else { return nil }
+        let clamped = min(100, Double(line[range]) ?? 0)
+        let lower = line.lowercased()
+        let usedKeywords = ["used", "spent", "consumed"]
+        let remainingKeywords = ["left", "remaining", "available"]
+        if usedKeywords.contains(where: lower.contains) {
+            return Int((100 - clamped).rounded())
+        }
+        if remainingKeywords.contains(where: lower.contains) {
+            return Int(clamped.rounded())
+        }
+        return nil
+    }
+
+    private static func isLikelyStatusContextLine(_ line: String) -> Bool {
+        guard line.contains("|") else { return false }
+        let lower = line.lowercased()
+        let modelTokens = ["opus", "sonnet", "haiku", "default"]
+        return modelTokens.contains(where: lower.contains)
+    }
+
+    private static func extractFirst(pattern: String, text: String) -> String? {
+        TextParsing.firstCapture(pattern: pattern, text: text, options: [.caseInsensitive])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func extractIdentity(usageText: String, statusText: String?) -> ClaudeAccountIdentity {
+        let emailPatterns = [
+            #"(?i)Account:\s+([^\s@]+@[^\s@]+)"#,
+            #"(?i)Email:\s+([^\s@]+@[^\s@]+)"#,
+        ]
+        let looseEmailPatterns = [
+            #"(?i)Account:\s+(\S+)"#,
+            #"(?i)Email:\s+(\S+)"#,
+        ]
+        func first(_ patterns: [String]) -> String? {
+            for text in [usageText, statusText ?? ""] {
+                for pattern in patterns {
+                    if let value = self.extractFirst(pattern: pattern, text: text) { return value }
+                }
+            }
+            return nil
+        }
+        let email = first(emailPatterns) ?? first(looseEmailPatterns)
+        let orgPatterns = [
+            #"(?i)Org:\s*(.+)"#,
+            #"(?i)Organization:\s*(.+)"#,
+        ]
+        // Suppress org if it’s just the email prefix (common in CLI panels).
+        let org = first(orgPatterns).flatMap { value -> String? in
+            guard !value.isEmpty else { return nil }
+            if let email, value.lowercased().hasPrefix(email.lowercased()) { return nil }
+            return value
+        }
+
+        // Prefer explicit login method from /status, then fall back to /usage header heuristics.
+        let login = self.extractLoginMethod(text: statusText ?? "") ?? self.extractLoginMethod(text: usageText)
+        return ClaudeAccountIdentity(accountEmail: email, accountOrganization: org, loginMethod: login)
+    }
+
+    private static func extractUsageError(text: String) -> String? {
+        if let jsonHint = self.extractUsageErrorJSON(text: text) {
+            return jsonHint
+        }
+
+        let lower = text.lowercased()
+        let compact = lower.filter { !$0.isWhitespace }
+        if lower.contains("do you trust the files in this folder?"), !lower.contains("current session") {
+            let folder = self.extractFirst(
+                pattern: #"Do you trust the files in this folder\?\s*(?:\r?\n)+\s*([^\r\n]+)"#,
+                text: text)
+            if let folderHint = folder, !folderHint.isEmpty {
+                return """
+                Claude CLI is waiting for a folder trust prompt (\(folderHint)). CodexBar tries to auto-accept this, \
+                but if it keeps appearing run: `cd "\(folderHint)" && claude` and choose “Yes, proceed”, then retry.
+                """
+            }
+            return """
+            Claude CLI is waiting for a folder trust prompt. CodexBar tries to auto-accept this, but if it keeps \
+            appearing open `claude` once, choose “Yes, proceed”, then retry.
+            """
+        }
+        let failureLine = self.usageFailureLine(text: text)?.lowercased() ?? ""
+        if failureLine.contains("token_expired") || failureLine.contains("token has expired") {
+            return "Claude CLI token expired. Run `claude login` to refresh."
+        }
+        if failureLine.contains("authentication_error") {
+            return "Claude CLI authentication error. Run `claude login`."
+        }
+        let compactFailureLine = failureLine.filter { !$0.isWhitespace }
+        if failureLine.contains("rate_limit_error")
+            || compactFailureLine.contains("ratelimited")
+        {
+            return ClaudeCLIRateLimitGate.message
+        }
+        if self.usageCaptureHasSubscriptionNotice(compact), !self.hasQuotaData(compact) {
+            return text.localizedCaseInsensitiveContains(self.usageInsightsMarker)
+                ? "Claude CLI /usage returned usage insights without quota data."
+                : self.subscriptionQuotaUnavailableDescription
+        }
+        if compact.contains("failedtoloadusagedata") {
+            return "Claude CLI could not load usage data. Open the CLI and retry `/usage`."
+        }
+        return nil
+    }
+
+    private static func usageFailureLine(text: String) -> String? {
+        let pattern = #"failed\s*to\s*load\s*usage\s*data[^\r\n]*"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.matches(in: text, range: range).last,
+              let matchRange = Range(match.range, in: text)
+        else { return nil }
+        return String(text[matchRange])
+    }
+
+    private static func usageProbeError(message: String) -> ClaudeStatusProbeError {
+        let lower = message.lowercased()
+        let authenticationMarkers = [
+            "authentication_error",
+            "permission_error",
+            "token_expired",
+            "token expired",
+            "token has expired",
+            "oauth account information not found",
+            "does not have access to claude code",
+            "run /login",
+            "run `claude login`",
+            "run claude login",
+            "api error: 401",
+            "api error: 403",
+            "forbidden",
+            "invalid api key",
+            "invalid_api_key",
+            "invalid credential",
+            "not authenticated",
+            "not authorized",
+            "token revoked",
+            "unauthorized",
+        ]
+        if authenticationMarkers.contains(where: { lower.contains($0) }) {
+            return .authenticationFailed(message)
+        }
+        return .parseFailed(message)
+    }
+
+    private static func isUsageStillLoading(text: String) -> Bool {
+        let normalized = Self.cleanCapture(text).lowercased().filter { !$0.isWhitespace }
+        guard normalized.contains("loadingusage") else { return false }
+        return !self.usageCaptureHasQuotaValue(normalized) && self.firstPercent(text) == nil
+    }
+
+    /// A loading frame before a subscription notice is not quota data.
+    private static func hasQuotaData(_ normalized: String) -> Bool {
+        normalized.contains("currentsession") || normalized.contains("currentweek")
+            || normalized.contains("%used") || normalized.contains("%left") || normalized.contains("%remaining")
+            || normalized.contains("%available")
+    }
+
+    public static func isSubscriptionQuotaUnavailableDescription(_ text: String?) -> Bool {
+        text?.localizedCaseInsensitiveContains("subscription notice without session quota data") == true
+    }
+
+    /// Collect remaining percentages in the order they appear; used as a backup when labels move/rename.
+    private static func firstPercent(_ text: String) -> Int? {
+        let normalized = text.lowercased().filter { !$0.isWhitespace }
+        let hasUsageWindows = normalized.contains("currentsession") || normalized.contains("currentweek")
+        let hasUsagePercentKeywords = normalized.contains("used") || normalized.contains("left")
+            || normalized.contains("remaining") || normalized.contains("available")
+        guard hasUsageWindows, hasUsagePercentKeywords else { return nil }
+
+        // Keep this strict to avoid matching Claude's status-line context meter (e.g. "0%") as session usage when the
+        // /usage panel is still rendering.
+        return text.components(separatedBy: .newlines).lazy.compactMap(self.percentFromLine).first
+    }
+
+    /// Ignore earlier screen fragments when a Settings/Usage navigation header is present.
+    static func trimToLatestUsagePanel(_ text: String) -> String? {
+        let lines = text.components(separatedBy: .newlines)
+        // A trailing /status screen shares the header. Stop at the newest complete or partial usage panel.
+        var end = lines.endIndex
+        for start in lines.indices.reversed() {
+            let header = self.normalizedForLabelSearch(lines[start])
+            guard header.hasPrefix("settings"), header.contains("usage") else { continue }
+            let panel = lines[start..<end].joined(separator: "\n")
+            // Same one-edit session-label tolerance as `parse`, so a garbled newest panel is not skipped for stale
+            // rows.
+            let isUsagePanel = self.usageOutputLooksRelevant(panel) || lines[start..<end].contains {
+                let label = self.normalizedForLabelSearch($0)
+                return label.contains("nousagedata") || self.matchesLabel(label, "currentsession", within: 1)
+            }
+            if isUsagePanel { return panel }
+            end = start
+        }
+        return nil
+    }
+
+    /// Stable `usage.details` row ID carrying the CLI's unavailable per-model breakdown notice.
+    public static let modelBreakdownDetailRowID = "claude-model-breakdown"
+
+    static func modelBreakdownNotice(in text: String) -> String? {
+        let clean = self.cleanCapture(text)
+        // Preserve the diagnostic, without advertising the CLI's interactive retry shortcut.
+        return self.extractFirst(
+            pattern: #"(Per-model breakdown unavailable(?:[ \t]*\([^\r\n)]*\))?)"#,
+            text: self.trimToLatestUsagePanel(clean) ?? clean)
+    }
+
+    /// Recognizes the "all models" weekly bucket even when the TUI capture dropped or duplicated a
+    /// character (e.g. "all modls"). Claude renders `/usage` as a redrawing TUI, so the same
+    /// "Current week (all models)" line can be captured mid-repaint; without tolerant matching that
+    /// garbled copy escapes the all-models filter and is surfaced as a bogus second weekly row
+    /// ("all modls only") beside the real Weekly limit. Genuine model-scoped names (Opus, Sonnet,
+    /// Fable, …) are far outside this edit-distance window.
+    private static func isAllModelsWeeklyModel(_ normalizedModel: String) -> Bool {
+        self.matchesLabel(normalizedModel, "allmodels", within: 2)
+    }
+
+    /// Skip Levenshtein work for long panel lines that cannot be a partially drawn quota label.
+    private static func matchesLabel(_ text: String, _ label: String, within edits: Int) -> Bool {
+        if text == label { return true }
+        guard abs(text.unicodeScalars.count - label.unicodeScalars.count) <= edits else { return false }
+        let target = Array(label.unicodeScalars)
+        var row = Array(0...target.count)
+        for (i, scalar) in text.unicodeScalars.enumerated() {
+            var previousDiagonal = row[0]
+            row[0] = i + 1
+            for (index, character) in target.enumerated() {
+                let j = index + 1
+                let deletion = row[j] + 1
+                let insertion = row[j - 1] + 1
+                let substitution = previousDiagonal + (scalar == character ? 0 : 1)
+                previousDiagonal = row[j]
+                row[j] = Swift.min(deletion, insertion, substitution)
+            }
+        }
+        return row[target.count] <= edits
+    }
+
+    private static func resetFromLine(_ line: String) -> String? {
+        let range = line.range(of: #"(?i)\bresets?\b"#, options: .regularExpression)
+            ?? line.range(of: #"\b(?:Reset|Resets)(?=[A-Z0-9])"#, options: .regularExpression)
+        guard let range else { return nil }
+        let raw = String(line[range.lowerBound...])
+        return self.cleanResetLine(raw)
+    }
+
+    private static func normalizedForLabelSearch(_ text: String) -> String {
+        String(text.lowercased().unicodeScalars.filter(CharacterSet.alphanumerics.contains))
+    }
+
+    private static func cleanResetLine(_ raw: String) -> String {
+        // TTY capture sometimes appends a stray ")" at line ends; trim it to keep snapshots stable.
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: " )"))
+        cleaned = cleaned.replacingOccurrences(
+            of: #"(?i)\b([A-Za-z]{3}\s+\d{1,2})\s+t\s+(\d)"#,
+            with: "$1 at $2",
+            options: .regularExpression)
+        let openCount = cleaned.count(where: { $0 == "(" })
+        let closeCount = cleaned.count(where: { $0 == ")" })
+        if openCount > closeCount {
+            cleaned.append(")")
+        }
+        return cleaned
+    }
+
+    /// Parses explicit-year resets at their stated occurrence; recurring forms resolve forward in any explicit
+    /// timezone.
+    public static func parseResetDate(from text: String?, now: Date = .init()) -> Date? {
+        self.parseResetDate(from: text, now: now, expectedWindow: nil)
+    }
+
+    /// Quota surfaces may accept a recently stale occurrence when the next occurrence cannot belong to that window.
+    package static func parseResetDate(
+        from text: String?,
+        now: Date = .init(),
+        expectedWindow: TimeInterval?) -> Date?
+    {
+        guard let normalized = self.normalizeResetInput(text) else { return nil }
+        let (raw, timeZone) = normalized
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone ?? TimeZone.current
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = formatter.timeZone
+        // Parse yearless Feb 29 independently of the current year, then resolve validated calendar occurrences.
+        formatter.defaultDate = calendar.date(from: DateComponents(year: 2000, month: 1, day: 1))
+
+        func components(_ formats: [String], _ fields: Set<Calendar.Component>) -> DateComponents? {
+            for format in formats {
+                formatter.dateFormat = format
+                if let date = formatter.date(from: raw) {
+                    return calendar.dateComponents(fields, from: date)
+                }
+            }
+            return nil
+        }
+
+        let candidates: [Date]
+        if let date = components(Self.resetDateTimeWithExplicitYear, [.year, .month, .day, .hour, .minute]) {
+            candidates = self.exactLocalOccurrences(date, calendar: calendar)
+        } else if let date = components(Self.resetDateTimeWithMinutes, [.month, .day, .hour, .minute])
+            ?? components(Self.resetDateTimeHourOnly, [.month, .day, .hour])
+        {
+            let currentYear = calendar.component(.year, from: now)
+            // Eight years covers the Gregorian century gap between leap days (2096 to 2104).
+            candidates = ((currentYear - 8)...(currentYear + 8)).flatMap { year in
+                var target = date
+                target.year = year
+                return self.exactLocalOccurrences(target, calendar: calendar)
+            }
+        } else if let time = components(Self.resetTimeWithMinutes, [.hour, .minute])
+            ?? components(Self.resetTimeHourOnly, [.hour])
+        {
+            let today = calendar.startOfDay(for: now)
+            candidates = (-1...1).flatMap { offset -> [Date] in
+                guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { return [] }
+                var target = calendar.dateComponents([.year, .month, .day], from: day)
+                target.hour = time.hour
+                target.minute = time.minute
+                return self.exactLocalOccurrences(target, calendar: calendar)
+            }
+        } else {
+            return nil
+        }
+        return self.resolveOccurrence(candidates, now: now, expectedWindow: expectedWindow)
+    }
+
+    private static func resolveOccurrence(
+        _ candidates: [Date],
+        now: Date,
+        expectedWindow: TimeInterval?) -> Date?
+    {
+        let sortedCandidates = candidates.sorted()
+        guard let future = sortedCandidates.first(where: { $0 >= now }) else { return sortedCandidates.last }
+        guard let expectedWindow else { return future }
+
+        let horizon = max(0, expectedWindow)
+        let past = sortedCandidates.last(where: { $0 < now })
+        let pastIsPlausible = past.map { now.timeIntervalSince($0) <= horizon } ?? false
+        let futureIsPlausible = future.timeIntervalSince(now) <= horizon
+        return pastIsPlausible && !futureIsPlausible ? past : future
+    }
+
+    /// Returns both instants when a local wall time repeats during a daylight-saving transition.
+    private static func exactLocalOccurrences(_ components: DateComponents, calendar: Calendar) -> [Date] {
+        guard let year = components.year, let month = components.month,
+              let day = components.day, let hour = components.hour else { return [] }
+        let target = DateComponents(
+            timeZone: calendar.timeZone,
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: components.minute ?? 0,
+            second: 0)
+        func matches(_ date: Date) -> Bool {
+            let local = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+            return local.year == target.year && local.month == target.month && local.day == target.day
+                && local.hour == target.hour && local.minute == target.minute && local.second == 0
+        }
+        guard let firstApproximation = calendar.date(from: target), matches(firstApproximation) else { return [] }
+        let startOfDay = calendar.startOfDay(for: firstApproximation)
+        guard let searchStart = calendar.date(byAdding: .second, value: -1, to: startOfDay) else { return [] }
+
+        var results: [Date] = []
+        for policy in [Calendar.RepeatedTimePolicy.first, .last] {
+            guard let date = calendar.nextDate(
+                after: searchStart,
+                matching: target,
+                matchingPolicy: .strict,
+                repeatedTimePolicy: policy,
+                direction: .forward), matches(date), !results.contains(date) else { continue }
+            results.append(date)
+        }
+        return results
+    }
+
+    private static let resetTimeWithMinutes = ["h:mma", "h:mm a", "HH:mm", "H:mm"]
+    private static let resetTimeHourOnly = ["ha", "h a"]
+
+    /// Try every minute-bearing format before any hour-only format.
+    private static let resetDateTimeWithExplicitYear = [
+        ["h:mma", "h:mm a", "HH:mm"],
+        ["ha", "h a", "HH"],
+    ].flatMap { times in
+        ["MMM d, yyyy,", "MMM d, yyyy", "MMM d yyyy"].flatMap { date in
+            times.map { "\(date) \($0)" }
+        }
+    }
+
+    private static let resetDateTimeWithMinutes = [
+        "MMM d, h:mma",
+        "MMM d, h:mm a",
+        "MMM d h:mma",
+        "MMM d h:mm a",
+        "MMM d, HH:mm",
+        "MMM d HH:mm",
+    ]
+
+    private static let resetDateTimeHourOnly = [
+        "MMM d, ha",
+        "MMM d, h a",
+        "MMM d ha",
+        "MMM d h a",
+    ]
+
+    private static func normalizeResetInput(_ text: String?) -> (String, TimeZone?)? {
+        guard var raw = text?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        raw = raw.replacingOccurrences(of: #"(?i)^resets?:?\s*"#, with: "", options: .regularExpression)
+        // Newer CLIs append window progress after the reset ("· day 1 of 7", "· 31m of 5h").
+        if let separator = raw.range(of: "·") {
+            raw = String(raw[..<separator.lowerBound])
+        }
+        raw = raw.replacingOccurrences(of: " at ", with: " ", options: .caseInsensitive)
+        raw = raw.replacingOccurrences(of: #"(?i)\b([A-Za-z]{3})(\d)"#, with: "$1 $2", options: .regularExpression)
+        raw = raw.replacingOccurrences(of: #",(\d)"#, with: ", $1", options: .regularExpression)
+        raw = raw.replacingOccurrences(of: #"(?i)(\d)at(?=\d)"#, with: "$1 ", options: .regularExpression)
+        raw = raw.replacingOccurrences(
+            of: #"(?<=\d)\.(\d{2})\b"#,
+            with: ":$1",
+            options: .regularExpression)
+
+        let timeZone = self.extractTimeZone(from: &raw)
+        raw = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : (raw, timeZone)
+    }
+
+    private static func extractTimeZone(from text: inout String) -> TimeZone? {
+        guard let tzRange = text.range(of: #"\(([^)]+)\)"#, options: .regularExpression) else { return nil }
+        let tzID = String(text[tzRange]).trimmingCharacters(in: CharacterSet(charactersIn: "() "))
+        text.removeSubrange(tzRange)
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return TimeZone(identifier: tzID)
+    }
+
+    /// Extract login/plan string from CLI output.
+    private static func extractLoginMethod(text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        if let explicit = self.extractFirst(pattern: #"(?i)login\s+method:\s*(.+)"#, text: text) {
+            return ClaudePlan.cliCompatibilityLoginMethod(UsageFormatter.cleanPlanName(explicit))
+        }
+        // Capture any "Claude <...>" phrase (e.g., Max/Pro/Ultra/Team) to avoid future plan-name churn.
+        // Strip any leading ANSI that may have survived (rare) before matching.
+        // Use horizontal whitespace ([ \t]) rather than \s so the match stays on a single rendered line:
+        // \s spans newlines, which let "…use Claude" bridge into the /usage panel's "d → today" hint and
+        // produced a bogus "Dtoday" plan label after ANSI stripping glued the lines together.
+        let planPattern = #"(?i)(claude[ \t]+[a-z0-9][a-z0-9 \t._-]{0,24})"#
+        guard let regex = try? NSRegularExpression(pattern: planPattern) else { return nil }
+        for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+            guard let range = Range(match.range, in: text) else { continue }
+            let cleaned = UsageFormatter.cleanPlanName(String(text[range]))
+            let plan = ClaudePlan.cliCompatibilityLoginMethod(cleaned) ?? cleaned
+            if !plan.lowercased().contains("code") { return plan }
+        }
+        return nil
+    }
+
+    private static func dumpIfNeeded(enabled: Bool, reason: String, usage: String, status: String?) {
+        guard enabled else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        var parts = [
+            "=== Claude parse dump @ \(stamp) ===",
+            "Reason: \(reason)",
+            "",
+            "--- usage (clean) ---",
+            usage,
+            "",
+        ]
+        if let status {
+            parts.append(contentsOf: [
+                "--- status (raw/optional) ---",
+                status,
+                "",
+            ])
+        }
+        let body = parts.joined(separator: "\n")
+        Task { @MainActor in self.recordDump(body) }
+    }
+
+    // MARK: - Dump storage (in-memory ring buffer)
+
+    @MainActor private static var recentDumps: [String] = []
+
+    @MainActor private static func recordDump(_ text: String) {
+        if self.recentDumps.count >= 5 {
+            self.recentDumps.removeFirst()
+        }
+        self.recentDumps.append(text)
+    }
+
+    public static func latestDumps() async -> String {
+        await MainActor.run {
+            let result = Self.recentDumps.joined(separator: "\n\n---\n\n")
+            return result.isEmpty ? "No Claude parse dumps captured yet." : result
+        }
+    }
+
+    #if DEBUG
+    public static func _replaceDumpsForTesting(_ dumps: [String]) async {
+        await MainActor.run {
+            self.recentDumps = dumps
+        }
+    }
+    #endif
+
+    private static func extractUsageErrorJSON(text: String) -> String? {
+        let pattern = #"Failed\s*to\s*load\s*usage\s*data:\s*(\{.*\})"#
+        guard let jsonString = TextParsing.firstCapture(
+            pattern: pattern,
+            text: text,
+            options: [.dotMatchesLineSeparators])
+        else { return nil }
+        let compactJSON = jsonString.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+        guard let payload = try? JSONSerialization.jsonObject(with: Data(compactJSON.utf8)) as? [String: Any],
+              let error = payload["error"] as? [String: Any]
+        else {
+            return nil
+        }
+
+        let message = (error["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let details = error["details"] as? [String: Any]
+        let code = (details?["error_code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let type = (error["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if type == "rate_limit_error" {
+            return ClaudeCLIRateLimitGate.message
+        }
+
+        var parts: [String] = []
+        if let message, !message.isEmpty {
+            parts.append(message)
+        }
+        if let code, !code.isEmpty {
+            parts.append("(\(code))")
+        }
+
+        guard !parts.isEmpty else { return nil }
+        let hint = parts.joined(separator: " ")
+
+        if let code, code.lowercased().contains("token") {
+            return "\(hint). Run `claude login` to refresh."
+        }
+        if type == "authentication_error" || type == "permission_error" {
+            return "Claude CLI authentication error: \(hint). Run `claude login`."
+        }
+        return "Claude CLI error: \(hint)"
+    }
+
+    // MARK: - Process helpers
+
+    private static func resolvedBinaryPath(
+        binaryName: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment) -> String?
+    {
+        if binaryName.contains("/") {
+            return binaryName
+        }
+        return ClaudeCLIResolver.resolvedBinaryPath(environment: environment)
+    }
+
+    private static func isBinaryAvailable(_ binaryPathOrName: String?) -> Bool {
+        guard let binaryPathOrName else { return false }
+        return FileManager.default.isExecutableFile(atPath: binaryPathOrName)
+            || TTYCommandRunner.which(binaryPathOrName) != nil
+    }
+
+    static func probeWorkingDirectoryURL() -> URL {
+        let fm = FileManager.default
+        let dir = self.dedicatedProbeWorkingDirectoryURL()
+        guard self.isDedicatedProbeWorkingDirectory(dir) else { return fm.temporaryDirectory }
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            return dir
+        } catch {
+            return fm.temporaryDirectory
+        }
+    }
+
+    /// CodexBar's own probe directory. `probeWorkingDirectoryURL()` falls back to the shared temporary directory when
+    /// it cannot be created; only this directory may have Claude's workspace trust accepted on the user's behalf.
+    static func dedicatedProbeWorkingDirectoryURL() -> URL {
+        #if DEBUG
+        if let override = self.dedicatedProbeDirectoryOverrideForTesting {
+            return override
+        }
+        #endif
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        return base
+            .appendingPathComponent("CodexBar", isDirectory: true)
+            .appendingPathComponent("ClaudeProbe", isDirectory: true)
+    }
+
+    static func isDedicatedProbeWorkingDirectory(_ directory: URL) -> Bool {
+        let expected = self.dedicatedProbeWorkingDirectoryURL().standardizedFileURL
+        let parent = expected.deletingLastPathComponent()
+        let unredirected = parent.deletingLastPathComponent().resolvingSymlinksInPath()
+            .appendingPathComponent(parent.lastPathComponent, isDirectory: true)
+            .appendingPathComponent(expected.lastPathComponent, isDirectory: true)
+        return directory.standardizedFileURL.path == expected.path
+            && expected.resolvingSymlinksInPath().path == unredirected.path
+    }
+
+    static func preparedProbeWorkingDirectoryURL() -> URL {
+        let directory = self.probeWorkingDirectoryURL()
+        guard self.isDedicatedProbeWorkingDirectory(directory) else { return directory }
+        do {
+            try self.prepareProbeWorkingDirectory(at: directory)
+        } catch {
+            Self.log.warning(
+                "Claude probe local settings unavailable",
+                metadata: ["error": error.localizedDescription])
+        }
+        return directory
+    }
+
+    static func prepareProbeWorkingDirectory(at directory: URL, fileManager fm: FileManager = .default) throws {
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let claudeDirectory = directory.appendingPathComponent(".claude", isDirectory: true)
+        try fm.createDirectory(at: claudeDirectory, withIntermediateDirectories: true)
+
+        let settingsURL = claudeDirectory.appendingPathComponent("settings.local.json")
+        var settings = (try? self.readSettingsObject(from: settingsURL, fileManager: fm)) ?? [:]
+        settings["disableDeepLinkRegistration"] = "disable"
+        let data = try JSONSerialization.data(
+            withJSONObject: settings,
+            options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: settingsURL, options: .atomic)
+    }
+
+    private static func readSettingsObject(from url: URL, fileManager fm: FileManager) throws -> [String: Any] {
+        guard fm.fileExists(atPath: url.path) else {
+            return [:]
+        }
+        let data = try Data(contentsOf: url)
+        guard !data.isEmpty else {
+            return [:]
+        }
+        let object = try JSONSerialization.jsonObject(with: data)
+        return object as? [String: Any] ?? [:]
+    }
+
+    /// Run claude CLI inside a PTY so we can respond to interactive permission prompts.
+    private static func capture(
+        subcommand: String,
+        binary: String,
+        accountScope: String,
+        timeout: TimeInterval,
+        environment: [String: String]) async throws -> String
+    {
+        let stopOnSubstrings = subcommand == "/usage" ? ["Failed to load usage data"] : []
+        let idleTimeout: TimeInterval? = subcommand == "/usage" ? nil : 3.0
+        let sendEnterEvery: TimeInterval? = subcommand == "/usage" ? 0.8 : nil
+        let stopWhenNormalized: (@Sendable (String) -> Bool)? = subcommand == "/usage"
+            ? { @Sendable normalizedScan in
+                Self.usageCaptureIsComplete(normalizedScan)
+                    || Self.usageCaptureHasSubscriptionNotice(normalizedScan)
+            }
+            : nil
+        do {
+            return try await ClaudeCLISession.current.capture(
+                subcommand: subcommand,
+                binary: binary,
+                accountScope: accountScope,
+                timeout: timeout,
+                environment: environment,
+                idleTimeout: idleTimeout,
+                stopOnSubstrings: stopOnSubstrings,
+                stopWhenNormalized: stopWhenNormalized,
+                settleAfterStop: subcommand == "/usage" ? 2.0 : 0.25,
+                sendEnterEvery: sendEnterEvery)
+        } catch ClaudeCLISession.SessionError.processExited, ClaudeCLISession.SessionError.timedOut {
+            await ClaudeCLISession.current.reset()
+            throw ClaudeStatusProbeError.timedOut
+        } catch ClaudeCLISession.SessionError.launchFailed(_) {
+            throw ClaudeStatusProbeError.claudeNotInstalled
+        } catch {
+            await ClaudeCLISession.current.reset()
+            throw error
+        }
+    }
+
+    static func usageCaptureIsComplete(_ normalizedText: String) -> Bool {
+        // The CLI can show session quotas while its scoped weekly rows are still refreshing.
+        !normalizedText.contains("refreshing…esctocancel")
+            && !normalizedText.contains("refreshing...esctocancel")
+            && self.usageCaptureHasQuotaValue(normalizedText)
+    }
+
+    /// Plans without a five-hour session window start the quota rows at the weekly limit.
+    static func usageCaptureHasQuotaValue(_ normalizedText: String) -> Bool {
+        let insightsStart = normalizedText.range(of: "what'scontributingtoyourlimitsusage?")?.lowerBound
+            ?? normalizedText.endIndex
+        let quotaText = normalizedText[..<insightsStart]
+        let quotaLabel = quotaText.range(of: "currentsession") ?? quotaText.range(of: "currentweek")
+        let tail = quotaLabel.map { quotaText[$0.upperBound...] }
+            ?? normalizedText.range(of: "usagecredits", options: .backwards).map { normalizedText[$0.upperBound...] }
+        return tail?.range(of: #"[0-9]{1,3}(?:\.[0-9]+)?%"#, options: .regularExpression) != nil
+    }
+
+    private static func usageCaptureHasSubscriptionNotice(_ normalizedText: String) -> Bool {
+        normalizedText.contains("currentlyusingyoursubscription")
+            && normalizedText.contains("claudecodeusage")
+    }
+}
