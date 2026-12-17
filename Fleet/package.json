@@ -1,0 +1,12 @@
+{
+  "name": "codexbar-fleet",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Codex subscription usage across personal devices",
+  "license": "MIT",
+  "main": "main.cjs",
+  "scripts": {
+    "test": "node --test test/*.test.cjs"
+  },
+  "productName": "CodexBar Fleet"
+}
