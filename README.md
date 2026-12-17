@@ -11,6 +11,13 @@
 
 **两台 Mac 不需要服务器。** 两台都登录同一个 Apple 账户和同一个 ChatGPT 订阅，安装 Fleet 后，在菜单栏选择「全部设备 → 同步设置… → iCloud Drive」。点「保存」，选同一个私人 iCloud Drive 文件夹。另一台等文件同步后再选择这个文件夹。
 
+## Fleet Contributors
+
+| 贡献者 | 分工 |
+| --- | --- |
+| <a href="https://github.com/Tsuihanxx"><img src="https://avatars.githubusercontent.com/u/182429974?v=4&amp;s=80" width="36" height="36" align="middle" alt="Tsuihanxx"> @Tsuihanxx</a> | 提出跨设备统计需求，确定界面和统计口径，实际使用并验收。 |
+| <a href="https://github.com/codex"><img src="https://avatars.githubusercontent.com/u/267193182?v=4&amp;s=80" width="36" height="36" align="middle" alt="Codex"> @codex</a> | OpenAI 编程助手，负责 Fleet 的跨设备同步、客户端实现和测试。 |
+
 Fleet 是 [steipete/CodexBar](https://github.com/steipete/CodexBar) 的独立分支。下方保留上游说明，其中的下载链接和 Homebrew 命令安装的是原版。
 
 ---
