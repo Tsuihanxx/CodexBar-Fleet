@@ -120,14 +120,14 @@ def package(products):
         shutil.copy2(SOURCE / (name + ".cjs"), resources / "Fleet")
     info = dict(CFBundleIdentifier="local.codexbar.fleet", CFBundleName="CodexBar Fleet",
                 CFBundleExecutable="CodexBarFleet", CFBundlePackageType="APPL", LSUIElement=True,
-                CFBundleIconFile="Icon", CFBundleShortVersionString="0.2.0", CFBundleVersion="2",
+                CFBundleIconFile="Icon", CFBundleShortVersionString="0.2.1", CFBundleVersion="3",
                 LSMinimumSystemVersion="14.0", CFBundleDevelopmentRegion="en",
                 NSHumanReadableCopyright="Based on CodexBar © Peter Steinberger. MIT License.")
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", bundle], check=True)
     subprocess.run(["codesign", "--verify", "--strict", "--deep", bundle], check=True)
     if CONFIG == "release":
-        output = OUT / "CodexBar-Fleet-0.2.0-darwin-arm64.zip"
+        output = OUT / "CodexBar-Fleet-0.2.1-darwin-arm64.zip"
         subprocess.run(["ditto", "-c", "-k", "--keepParent", bundle, output], check=True)
     return bundle
 

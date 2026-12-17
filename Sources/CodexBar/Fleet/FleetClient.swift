@@ -3,7 +3,7 @@ import CodexBarCore
 
 @MainActor
 final class FleetClient {
-    static let enabled = Bundle.main.bundleIdentifier == "local.codexbar.fleet"
+    nonisolated static let enabled = Bundle.main.bundleIdentifier == "local.codexbar.fleet"
     static let shared = FleetClient()
     static let directory = URL.applicationSupportDirectory.appendingPathComponent("CodexBarFleet")
     static let preferencesURL = directory.appendingPathComponent("settings.json")

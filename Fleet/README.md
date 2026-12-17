@@ -1,4 +1,4 @@
-# CodexBar Fleet（macOS 0.2.0 / Windows 0.1.2）
+# CodexBar Fleet（macOS 0.2.1 / Windows 0.1.2）
 
 Mac 版直接使用原项目的 AppKit 菜单、SwiftUI 图表和设置窗口。Windows 版使用 Electron 托盘，两个客户端共用统计与同步逻辑。只统计 ChatGPT 订阅在 Codex 中产生、且能从所选设备的日志辨认的请求。五小时和每周额度来自同一订阅的服务端，费用按 API 定价折算，不是信用卡账单。
 

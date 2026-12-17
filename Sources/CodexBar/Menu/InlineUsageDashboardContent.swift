@@ -307,7 +307,9 @@ extension UsageMenuCardView.Model {
             value: (snapshot.last30DaysTokens.map(UsageFormatter.tokenCountString) ?? "—") + historySuffix,
             emphasis: false)
         var kpis: [InlineUsageDashboardModel.KPI]
-        if let requests = snapshot.last30DaysRequests {
+        // Keep request counts for drill-downs without replacing the Codex window metrics.
+        let fleetGrid = input.provider == .codex && FleetClient.enabled
+        if let requests = snapshot.last30DaysRequests, !fleetGrid {
             let count = UsageFormatter.tokenCountString(requests)
             kpis = [todayKPI, historyCost, historyTokens, .init(title: L("Requests"), value: count, emphasis: false)]
         } else {
@@ -316,20 +318,25 @@ extension UsageMenuCardView.Model {
                 value: (latest?.totalTokens.map(UsageFormatter.tokenCountString) ?? "—")
                     + UsageFormatter.incompleteUsageSuffix(latest?.incompleteRequestCount ?? 0),
                 emphasis: false)
-            if let week = weeks.first(where: { $0.isCurrent }) {
+            let week = weeks.first(where: { $0.isCurrent })
+            if fleetGrid || week != nil {
+                let estimated = fleetGrid || week?.boundariesAreEstimated == true
                 let title = L("Current window")
                 let tokens = L("%@ tokens", title)
                 let weekCost = InlineUsageDashboardModel.KPI(
-                    title: week.boundariesAreEstimated ? L("Estimated: %@", title) : title,
-                    value: Self.quotaMetricValue(week.totalCostUSD.map(convertedString), complete: week.costIsComplete),
+                    title: estimated ? L("Estimated: %@", title) : title,
+                    value: Self.quotaMetricValue(
+                        week?.totalCostUSD.map(convertedString),
+                        complete: week?.costIsComplete == true),
                     emphasis: true)
                 let weekTokens = InlineUsageDashboardModel.KPI(
-                    title: week.boundariesAreEstimated ? L("Estimated: %@", tokens) : tokens,
+                    title: estimated ? L("Estimated: %@", tokens) : tokens,
                     value: Self.quotaMetricValue(
-                        week.totalTokens.map(UsageFormatter.tokenCountString), complete: week.tokensAreComplete),
+                        week?.totalTokens.map(UsageFormatter.tokenCountString),
+                        complete: week?.tokensAreComplete == true),
                     emphasis: false)
                 kpis = [todayKPI, weekCost, latestTokens, weekTokens]
-                if historyDays > 7 { kpis += [historyCost, historyTokens] }
+                if fleetGrid || historyDays > 7 { kpis += [historyCost, historyTokens] }
             } else {
                 kpis = [todayKPI, historyCost, latestTokens, historyTokens]
             }
