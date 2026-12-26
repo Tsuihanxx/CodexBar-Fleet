@@ -6,8 +6,10 @@
 
 | 系统 | 下载文件 | 签名状态 |
 | --- | --- | --- |
-| macOS 14+，Apple Silicon（M 系列） | [Mac 0.2.1](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.2.1-darwin-arm64.zip) | 本地签名，未做 Apple 公证 |
-| Windows x64 | [Windows 0.1.2](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/download/fleet-2026.12.17/CodexBar-Fleet-0.1.2-win32-x64.zip) | 未签名 |
+| macOS 14+，Apple Silicon（M 系列） | [Mac 0.2.2](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/download/fleet-2026.12.26/CodexBar-Fleet-0.2.2-darwin-arm64.zip) | 本地签名，未做 Apple 公证 |
+| Windows x64 | [Windows 0.1.3](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/download/fleet-2026.12.26/CodexBar-Fleet-0.1.3-win32-x64.zip) | 未签名 |
+
+**个人中心用户请同时升级中心和客户端。** 新版会同步每周重置时间，修复提前重置后两端显示不同窗口的问题。[查看更新内容和升级步骤](https://github.com/Tsuihanxx/CodexBar-Fleet/releases/tag/fleet-2026.12.26)
 
 **两台 Mac 不需要服务器。** 两台都登录同一个 Apple 账户和同一个 ChatGPT 订阅，安装 Fleet 后，在菜单栏选择「全部设备 → 同步设置… → iCloud Drive」。点「保存」，选同一个私人 iCloud Drive 文件夹。另一台等文件同步后再选择这个文件夹。
 

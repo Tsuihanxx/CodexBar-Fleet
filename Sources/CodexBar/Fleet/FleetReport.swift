@@ -1,8 +1,30 @@
 import CodexBarCore
 import Foundation
 
-/// The native menu renders CodexBar's own cost snapshot, including its quota-week projections.
+/// The native menu renders CodexBar's cost snapshot with the paired clients' window totals.
 struct FleetReport: Decodable, Sendable {
+    struct Window: Decodable, Sendable {
+        let start: Double
+        let reset: Double
+        let tokens: Int
+        let usd: Double
+        let count: Int
+        let unpriced: Int
+
+        func week(offset: Int, partial: Bool) -> CostUsageQuotaWeek {
+            CostUsageQuotaWeek(
+                offset: offset,
+                start: Date(timeIntervalSince1970: self.start / 1000),
+                end: Date(timeIntervalSince1970: self.reset / 1000),
+                totalTokens: self.tokens,
+                totalCostUSD: self.unpriced > 0 && self.unpriced == self.count ? nil : self.usd,
+                entryCount: self.count,
+                tokensAreComplete: !partial,
+                costIsComplete: !partial && self.unpriced == 0)
+        }
+    }
+
+    let windows: [Window]?
     struct Totals: Decodable, Sendable {
         let tokens: Int
         let usd: Double
@@ -116,7 +138,7 @@ struct FleetReport: Decodable, Sendable {
         let partial = self.conflicts > 0 || self.status.scan?.errors != 0 ||
             self.status.scan?.done != self.status.scan?.total || (self.status.scan?.excluded ?? 0) > 0 ||
             self.status.syncError?.isEmpty != true
-        return CostUsageTokenSnapshot(
+        var snapshot = CostUsageTokenSnapshot(
             sessionTokens: entries.last?.totalTokens,
             sessionCostUSD: entries.last?.costUSD,
             sessionRequests: entries.last?.requestCount,
@@ -133,5 +155,9 @@ struct FleetReport: Decodable, Sendable {
             detailsAreComplete: true,
             quotaSlices: events,
             updatedAt: now)
+        if let windows = self.windows, !windows.isEmpty {
+            snapshot.fleetQuotaWeeks = windows.enumerated().map { $1.week(offset: $0, partial: partial) }
+        }
+        return snapshot
     }
 }

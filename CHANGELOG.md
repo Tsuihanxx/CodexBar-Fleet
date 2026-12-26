@@ -1,5 +1,11 @@
 # Changelog
 
+## CodexBar Fleet — 2026-12-26 (macOS 0.2.2 / Windows 0.1.3)
+
+- Share weekly reset times through the personal hub so both clients count the same requests after an early reset, even when no new requests arrive.
+- Show sync failures on the Mac device row and suggest checking Tailscale and the hub when the connection fails.
+- Upgrade the hub and both clients together. Existing iCloud Drive setups need no changes.
+
 ## 0.87.1 — Unreleased
 
 ### Added

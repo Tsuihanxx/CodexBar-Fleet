@@ -220,6 +220,8 @@ public struct CostUsageTokenSnapshot: Sendable, Equatable {
     public let hourly: [CostUsageHourlyEntry]
     /// Exact event-time slices for quota-window projection. Empty for legacy/coarse providers.
     public private(set) var quotaSlices: [CostUsageTimedEntry]
+    /// Fleet's paired clients use the same reset history, including early resets.
+    package var fleetQuotaWeeks: [CostUsageQuotaWeek]?
     public let updatedAt: Date
     /// A projected window's end; the source observation timestamp stays unchanged.
     public internal(set) var historyEndDate: Date?

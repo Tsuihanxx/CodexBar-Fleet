@@ -9,7 +9,7 @@ const { Store, hash } = require("../store.cjs");
 const { report } = require("../report.cjs");
 const { price } = require("../pricing.cjs");
 const { scanFile, requestId } = require("../collector.cjs");
-const { createHub, exchange, cloud } = require("../sync.cjs");
+const { createHub, exchange, cloud, hubBookmark } = require("../sync.cjs");
 
 const zone = "Asia/Singapore";
 const at = Date.parse("2026-01-15T15:59:30Z");
@@ -177,6 +177,53 @@ test("paired hub survives retries, disconnection, out-of-order collection, rejec
   assert.equal(summary(hub).total.tokens, 600);
   assert.equal(hub.high(), 4);
 });
+test("paired clients share an early weekly reset even with disjoint observations and no new requests", async (t) => {
+  const { a, b, hub } = setup(t);
+  const clients = [a, b].map((s) => ({ device: s.device, key: hash("key" + s.device) }));
+  const server = createHub(hub, { clients, zone });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const url = "http://127.0.0.1:" + server.address().port;
+  const [mac, win] = clients.map((c) => ({ ...c, url }));
+  const day = 86400000;
+  const now = Math.floor(Date.now() / 60000) * 60000;
+  const first = now - 6 * day;
+  const second = now - day;
+  const end = second + 7 * day;
+  for (const [index, time] of [first - 1, first, second - 1, second].entries()) {
+    a.add("Mac", { ...row("sample" + index, 100 * (index + 1)), at: time });
+  }
+  a.observe(first + 60000, [{ span: 10080, reset: first + 7 * day, used: 10 }]);
+  await exchange(a, mac);
+  await exchange(b, win);
+  const count = a.high();
+  // A zero-use sliding prediction is not a separate past window.
+  b.observe(second - 300000, [{ span: 10080, reset: end - 300000, used: 0 }]);
+  b.observe(second, [{ span: 10080, reset: end, used: 0 }]);
+  b.observe(second + 60000, [{ span: 10080, reset: end, used: 3 }]);
+  b.observe(second + 120000, [{ span: 10080, reset: end + 1000, used: 4 }]);
+  b.observe(now, [{ span: 300, reset: now + 60000, used: 8 }]);
+  await exchange(b, win);
+  await exchange(a, mac);
+  assert.equal(a.high(), count);
+  const windows = (store, config, native) =>
+    report(store, zone, "", now, 1, false, true, native, store.get(hubBookmark(config)).resets).windows;
+  const actual = windows(a, mac, true);
+  assert.deepEqual(actual, windows(b, win, false));
+  assert.deepEqual(
+    actual.map((w) => [w.start, w.reset, w.tokens]),
+    [
+      [second, end, 400],
+      [first, second, 500],
+    ],
+  );
+  assert.equal(actual[1].count, 2);
+});
+
 test("two independent Mac databases converge after iCloud file gap and duplicate delivery", async (t) => {
   const { root, a, b } = setup(t);
   const config = { zone, folder: root };

@@ -2,7 +2,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const http = require("node:http");
 const path = require("node:path");
-const { hash, deviceName } = require("./store.cjs");
+const { hash, deviceName, week, distinctResets } = require("./store.cjs");
 const { gzipSync, gunzipSync } = require("node:zlib");
 
 function seal(key, body) {
@@ -16,6 +16,15 @@ function open(key, data) {
   decipher.setAuthTag(data.subarray(-16));
   const compressed = Buffer.concat([decipher.update(data.subarray(12, -16)), decipher.final()]);
   return JSON.parse(gunzipSync(compressed, { maxOutputLength: 1024 * 1024 }));
+}
+
+function sharedResets(store, config, now) {
+  const observations = config.clients.map((client) => store.get("weekly:" + client.device)).filter(Boolean);
+  if (config.collect) observations.push(store.weeklyEvidence(now));
+  const stable = observations.flatMap((obs) => obs.stable).filter((reset) => reset >= now - 6 * week);
+  const live = Math.max(0, ...observations.map((obs) => obs.live || 0));
+  if (live > now) stable.push(live);
+  return distinctResets(stable);
 }
 
 function createHub(store, config) {
@@ -56,6 +65,13 @@ function createHub(store, config) {
       peers[client.device] = now;
       if (config.collect) peers[store.device] = store.get("collected", 0);
       store.transaction(() => {
+        if (data.weekly) {
+          const { stable, live } = data.weekly;
+          const valid = (reset) => Number.isSafeInteger(reset) && reset > 0 && reset <= now + week + 180000;
+          if (!Array.isArray(stable) || stable.length > 8 || !stable.every(valid) || (live !== null && !valid(live)))
+            throw Error("无效的窗口时间");
+          store.set("weekly:" + client.device, { stable, live });
+        }
         for (const row of data.rows) store.add(client.device, row);
         store.set("peers", peers);
       });
@@ -66,6 +82,7 @@ function createHub(store, config) {
         epoch,
         peers,
         zone: config.zone,
+        resets: sharedResets(store, config, now),
         ...store.batch(after),
         more: store.high(),
       };
@@ -80,12 +97,17 @@ function createHub(store, config) {
   return server;
 }
 
+function hubBookmark({ url, key, trustHome }) {
+  return "hub:" + hash(url + key + (trustHome ? "" : "strict"));
+}
+
 async function exchange(store, config) {
   const { key, url } = config;
   if (!/^[a-f0-9]{64}$/.test(key)) throw Error("配对密钥格式错误");
   const endpoint = new URL("/v1/sync", url);
   if (!["http:", "https:"].includes(endpoint.protocol)) throw Error("地址错误");
-  const bookmark = "hub:" + hash(url + key + (config.trustHome ? "" : "strict"));
+  const bookmark = hubBookmark(config);
+  const weekly = store.weeklyEvidence();
   let pointer = store.get(bookmark, { push: 0, pull: 0 });
   for (let page = 0; page < 1024; page++) {
     const local = store.batch(pointer.push, store.device, Boolean(config.trustHome));
@@ -98,6 +120,7 @@ async function exchange(store, config) {
       scope: store.scope,
       epoch: pointer.epoch,
       after: pointer.pull,
+      weekly,
       rows: local.items.map((x) => x.row),
     });
     const response = await fetch(endpoint, {
@@ -111,7 +134,7 @@ async function exchange(store, config) {
     const result = open(key, Buffer.from(await response.arrayBuffer()));
     if (result.nonce !== nonce || result.role !== "pull") throw Error("响应校验失败");
     const reset = pointer.epoch && pointer.epoch !== result.epoch;
-    pointer = { push: reset ? 0 : local.end, pull: result.end, epoch: result.epoch };
+    pointer = { push: reset ? 0 : local.end, pull: result.end, epoch: result.epoch, resets: result.resets };
     store.transaction(() => {
       for (const { device, row } of result.items) store.add(device, row);
       store.set(bookmark, pointer);
@@ -207,4 +230,4 @@ async function cloud(store, config) {
   store.set("peers", peers);
   if (missing) throw Error("等待 iCloud 补齐缺失的批次");
 }
-module.exports = { createHub, exchange, cloud };
+module.exports = { createHub, exchange, cloud, hubBookmark };

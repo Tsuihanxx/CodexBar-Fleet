@@ -16,6 +16,7 @@ final class FleetClient {
     private(set) var failure: String?
     private(set) var device = ""
     private var days = 30
+    private var sentQuotaAt: Date?
 
     static func prepare() throws {
         let fm = FileManager.default
@@ -77,6 +78,7 @@ final class FleetClient {
 
     func start(store: UsageStore) {
         self.stop()
+        self.sentQuotaAt = nil
         self.store = store
         self.failure = nil
         self.days = min(store.settings.costUsageHistoryDays, 365)
@@ -153,11 +155,32 @@ final class FleetClient {
         }
         self.report = report
         self.failure = nil
+        self.sendWeeklyObservation(from: store)
         if store.settings.costUsageBucketTimeZoneIdentifier != report.zone {
             store.settings.costUsageBucketTimeZoneIdentifier = report.zone
         }
         store.tokenErrors[.codex] = nil
         store.publishTokenSnapshot(snapshot, for: .codex)
+    }
+
+    private func sendWeeklyObservation(from store: UsageStore) {
+        guard let commands, let usage = store.snapshot(for: .codex), usage.updatedAt != self.sentQuotaAt else { return }
+        let presentation = ProviderDescriptorRegistry.descriptor(for: .codex).presentation
+        guard let weekly = presentation.semanticWindows(snapshot: usage).weekly,
+              let reset = CostUsageTokenSnapshot.quotaWeekReset(from: weekly) else { return }
+        let weeklySample = [
+            "at": (usage.updatedAt.timeIntervalSince1970 * 1000).rounded(),
+            "reset": (reset.timeIntervalSince1970 * 1000).rounded(),
+            "used": weekly.usedPercent,
+        ]
+        do {
+            var payload = try JSONSerialization.data(withJSONObject: ["weekly": weeklySample])
+            payload.append(10)
+            try commands.write(contentsOf: payload)
+            self.sentQuotaAt = usage.updatedAt
+        } catch {
+            self.failure = error.localizedDescription
+        }
     }
 
     private func unavailable(_ reason: String) {

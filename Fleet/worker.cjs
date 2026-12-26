@@ -1,7 +1,7 @@
 const { workerData, parentPort } = require("node:worker_threads");
 const { Store } = require("./store.cjs");
 const { account, quota, scan } = require("./collector.cjs");
-const { exchange, cloud } = require("./sync.cjs");
+const { exchange, cloud, hubBookmark } = require("./sync.cjs");
 const { report } = require("./report.cjs");
 const { dir, config, nativeMenu } = workerData;
 let store,
@@ -17,9 +17,20 @@ let status = {},
 function publish(refresh = false) {
   if (!store) return;
   const zone = config.mode === "off" ? config.zone : store.get("zone", config.zone);
-  const key = [store.high(), zone, days, selection, Math.floor(Date.now() / 60000)].join("/");
+  const resets = config.mode === "hub" ? store.get(hubBookmark(config))?.resets : null;
+  const key = [store.high(), zone, days, selection, resets, Math.floor(Date.now() / 60000)].join("/");
   if (refresh || cache?.key !== key) {
-    const data = report(store, zone, selection, Date.now(), days, config.mode === "off", config.trustHome, nativeMenu);
+    const data = report(
+      store,
+      zone,
+      selection,
+      Date.now(),
+      days,
+      config.mode === "off",
+      config.trustHome,
+      nativeMenu,
+      resets,
+    );
     cache = { key, data };
   }
   const peers = config.mode === "off" ? {} : store.get("peers", {});
@@ -40,7 +51,10 @@ async function sync() {
     status.syncError = "";
     status.synced = Date.now();
   } catch (e) {
-    status.syncError = e.code || e.message;
+    status.syncError =
+      config.mode === "hub" && (e.message === "fetch failed" || e.name === "TimeoutError")
+        ? "无法连接个人中心，请检查 Tailscale 和中心服务"
+        : e.code || e.message;
   }
 }
 async function tick() {
@@ -99,6 +113,11 @@ async function tick() {
   }
 }
 parentPort.on("message", (msg) => {
+  if (nativeMenu && msg.weekly) {
+    const { at, reset, used } = msg.weekly;
+    if (store && config.mode === "hub" && Number.isSafeInteger(at)) store.observe(at, [{ span: 10080, reset, used }]);
+    return;
+  }
   if (msg.refresh) {
     force = true;
     tick();

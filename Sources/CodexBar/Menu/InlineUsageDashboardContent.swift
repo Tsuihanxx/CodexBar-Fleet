@@ -154,6 +154,7 @@ extension UsageMenuCardView.Model {
         -> [CostUsageQuotaWeek]
     {
         let presentation = ProviderDescriptorRegistry.descriptor(for: input.provider).presentation
+        if input.provider == .codex, let weeks = snapshot.fleetQuotaWeeks { return weeks }
         guard presentation.menuCard.showsQuotaWeekCost, historyDays >= 7 else { return [] }
         let weeklyWindow = input.snapshot.flatMap { presentation.semanticWindows(snapshot: $0).weekly }
         // A provider whose surfaced reset is not one stable account-wide quota cannot derive past

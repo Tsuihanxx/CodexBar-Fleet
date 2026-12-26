@@ -98,6 +98,7 @@ function update(data) {
         path.join(dir, "ui-check.json"),
         JSON.stringify({
           ...rendered,
+          windows: data.windows.map(({ start, reset, tokens, usd }) => ({ start, reset, tokens, usd })),
           at: Date.now(),
           tray: !tray.isDestroyed(),
           login: app.getLoginItemSettings().openAtLogin,

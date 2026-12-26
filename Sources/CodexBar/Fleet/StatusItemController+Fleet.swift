@@ -28,6 +28,16 @@ extension StatusItemController {
                 "providers": self.store.enabledFirstPartyProvidersForDisplay().map(\.rawValue),
                 "date": Date.now.timeIntervalSince1970,
             ]
+            if let weeks = snapshot?.fleetQuotaWeeks {
+                result["windows"] = weeks.map { week in
+                    [
+                        "start": week.start.timeIntervalSince1970 * 1000,
+                        "reset": week.end.timeIntervalSince1970 * 1000,
+                        "tokens": Double(week.totalTokens ?? 0),
+                        "usd": week.totalCostUSD ?? 0,
+                    ]
+                }
+            }
             for key in ["usageHistorySubmenu", "menuCardCost"] {
                 guard let item = menu.items.first(where: { $0.representedObject as? String == key }),
                       let child = item.submenu else { continue }
@@ -48,7 +58,8 @@ extension StatusItemController {
         let client = FleetClient.shared
         let report = client.report
         let title = client.device.isEmpty ? "全部设备" : client.device
-        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let disconnected = client.failure != nil || report?.status.syncError?.isEmpty == false
+        let parent = NSMenuItem(title: disconnected ? title + " · 同步未完成" : title, action: nil, keyEquivalent: "")
         let devices = NSMenu(title: title)
         devices.autoenablesItems = false
         let names = Set(report?.peers.keys.map(\.self) ?? []).union(report?.devices.keys.map(\.self) ?? [])

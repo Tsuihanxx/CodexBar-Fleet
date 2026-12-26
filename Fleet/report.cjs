@@ -1,4 +1,5 @@
 const { price } = require("./pricing.cjs");
+const { week } = require("./store.cjs");
 const dayMs = 86400000;
 const newTotal = () => ({ tokens: 0, usd: 0, count: 0, unpriced: 0, assumed: 0, input: 0, cached: 0, output: 0 });
 function add(total, row, amount) {
@@ -60,6 +61,17 @@ function combine(rows, strictDevice) {
   return combined;
 }
 
+function usageWindows(resets, now) {
+  if (!resets?.length || resets[0] <= now) return [];
+  // Each forecast establishes a start, even when the planned end was cancelled.
+  // A replacement window closes its predecessor early. Never count the overlap twice.
+  return resets.slice(0, 2).map((reset, i) => ({
+    ...newTotal(),
+    start: reset - week,
+    reset: i === 0 ? reset : Math.min(reset, resets[i - 1] - week),
+  }));
+}
+
 function report(
   store,
   zone,
@@ -69,6 +81,7 @@ function report(
   localOnly = false,
   trustHome = true,
   nativeMenu = false,
+  resets = null,
 ) {
   const keys = dayList(now, zone, days);
   const calendar = new Intl.DateTimeFormat("sv-SE", { timeZone: zone });
@@ -76,13 +89,16 @@ function report(
   const quota = store.get("quota");
   const window = quota?.windows[0];
   const history = planHistory(store, window, now);
-  const windows = window
-    ? [window, ...history.past.slice(-3).reverse()].map((w) => ({
-        ...newTotal(),
-        reset: w.reset,
-        start: w.reset - window.span * 60000,
-      }))
-    : [];
+  const shared = usageWindows(resets, now);
+  const windows = shared.length
+    ? shared
+    : !nativeMenu && window
+      ? [window, ...history.past.slice(-3).reverse()].map((w) => ({
+          ...newTotal(),
+          reset: w.reset,
+          start: w.reset - window.span * 60000,
+        }))
+      : [];
   const start = Math.min(Date.parse(keys[0]) - dayMs, ...windows.map((w) => w.start));
   const records = localOnly
     ? store.db
@@ -113,7 +129,7 @@ function report(
     const session = bucket(sessions, row.session);
     add(session, row, amount);
     if (nativeMenu) {
-      // AppKit projects its own weekly reset boundaries, including early resets.
+      // The original AppKit projection remains available without a paired hub.
       slices.push([row.at, row.input + row.output, amount]);
       add(bucket((session.models ??= {}), row.model), row, amount);
     }

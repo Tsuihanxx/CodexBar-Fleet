@@ -146,7 +146,7 @@ function summary() {
     .map(
       (w, i) =>
         '<div class="recent"><div class="split"><span>' +
-        (i ? "上个观测窗口" : "当前窗口") +
+        (i ? "上一窗口" : "当前窗口") +
         "</span><b>" +
         usd(w) +
         " · " +

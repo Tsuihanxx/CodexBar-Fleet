@@ -2,6 +2,17 @@ const { DatabaseSync } = require("node:sqlite");
 const { createHash } = require("node:crypto");
 const { mkdirSync } = require("node:fs");
 const path = require("node:path");
+const week = 7 * 86400000;
+const resetTolerance = 120000;
+
+// Prefer the most frequently observed second when forecasts jitter slightly.
+function distinctResets(values) {
+  const resets = [];
+  for (const reset of values) {
+    if (!resets.some((other) => Math.abs(reset - other) < resetTolerance)) resets.push(reset);
+  }
+  return resets.sort((a, b) => b - a).slice(0, 8);
+}
 
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const digest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
@@ -108,8 +119,22 @@ class Store {
       this.point.run(w.reset, w.span, Math.floor(at / 60000) * 60000, w.used);
     }
   }
+  weeklyEvidence(now = Date.now()) {
+    // A zero-use forecast can slide forward on every poll until the first request.
+    // Keep it for the current window only, not as a series of tiny past windows.
+    const samples = this.db
+      .prepare(`
+      SELECT reset, count(*) AS samples, max(used) AS peak
+      FROM history WHERE span=10080 AND reset BETWEEN ? AND ? AND minute<=?
+      GROUP BY reset ORDER BY samples DESC, reset ASC
+    `)
+      .all(now - 6 * week, now + week + resetTolerance, now);
+    const stable = samples.filter((row) => row.peak > 0 || row.samples >= 2);
+    const live = samples.reduce((latest, row) => Math.max(latest, row.reset), 0);
+    return { stable: distinctResets(stable.map((row) => row.reset)), live: live > now ? live : null };
+  }
   close() {
     this.db.close();
   }
 }
-module.exports = { Store, hash, validate, deviceName, digest };
+module.exports = { Store, hash, validate, deviceName, digest, week, distinctResets };
